@@ -8,6 +8,7 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import tempfile
 import threading
 import time
@@ -156,6 +157,7 @@ class HTTPContext:
         self.ts_ip = ts_ip
         self.port = port
         self.search_index = RemoteFileIndex()
+        self.session_key = secrets.token_bytes(32)
 
 
 class TailSendHTTPServer(ThreadingHTTPServer):
@@ -200,7 +202,9 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         if not expected:
             return True
         provided = self._extract_token()
-        if provided and hmac.compare_digest(provided, expected):
+        if provided and hmac.compare_digest(provided.encode(), expected.encode()):
+            return True
+        if not provided and self._valid_session(expected):
             return True
         self._send_json(401, {"error": "unauthorized: valid auth_token required"})
         return False
@@ -212,15 +216,22 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         header_tok = self.headers.get("X-Auth-Token") or ""
         if header_tok.strip():
             return header_tok.strip()
-        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-        if qs.get("token"):
-            return qs["token"][0].strip()
-        cookie = self.headers.get("Cookie") or ""
-        for item in cookie.split(";"):
-            k, _, v = item.strip().partition("=")
-            if k == "tsb_token":
-                return urllib.parse.unquote(v).strip()
         return ""
+
+    def _session_value(self, expected: str, expiry: str) -> str:
+        payload = json.dumps([expected, expiry, self.client_address[0], self.headers.get("Host")])
+        return expiry + "." + hmac.digest(self.app.session_key, payload.encode(), "sha256").hex()
+
+    def _valid_session(self, expected: str) -> bool:
+        for item in self.headers.get("Cookie", "").split(";"):
+            key, _, value = item.strip().partition("=")
+            if key != "tsb_session" or not re.fullmatch(r"[0-9]{10}[.][a-f0-9]{64}", value):
+                continue
+            expiry = value[:10]
+            return int(expiry) > time.time() and hmac.compare_digest(
+                value, self._session_value(expected, expiry)
+            )
+        return False
 
     def _send_bytes(
         self,
@@ -372,7 +383,16 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         if not self._guard():
             return
         path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
-        if path.startswith("/api/push/"):
+        if path == "/api/login":
+            expected = str(self.app.cfg.get("auth_token") or "").strip()
+            if not expected or not self._extract_token():
+                self._send_json(401, {"error": "authorization header required"})
+                return
+            session = self._session_value(expected, str(int(time.time()) + 8 * 3600))
+            self._send_json(200, {"ok": True}, extra={
+                "Set-Cookie": f"tsb_session={session}; Path=/; HttpOnly; SameSite=Strict"
+            })
+        elif path.startswith("/api/push/"):
             self._api_push(path[len("/api/push/"):])
         elif path.startswith("/api/mark/"):
             self._api_mark(path[len("/api/mark/"):])
@@ -1450,17 +1470,8 @@ PAGE_HTML = r"""<!doctype html>
     try{localStorage.setItem('tsb_theme',next);}catch(e){}
   });
 
-  function getToken(){return localStorage.getItem('tsb_token')||'';}
-  function syncTokenCookie(){
-    var t=getToken();
-    if(t)document.cookie='tsb_token='+encodeURIComponent(t)+'; path=/; SameSite=Lax';
-  }
-  syncTokenCookie();
-  function authHeaders(extra){
-    var h=Object.assign({},extra||{});
-    var t=getToken();if(t)h['Authorization']='Bearer '+t;
-    return h;
-  }
+  try{localStorage.removeItem('tsb_token');}catch(e){}
+  document.cookie='tsb_token=; Max-Age=0; Path=/';
 
   function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
     return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
@@ -1504,7 +1515,6 @@ PAGE_HTML = r"""<!doctype html>
 
   function api(url,opts){
     opts=opts||{};
-    opts.headers=authHeaders(opts.headers);
     return fetch(url,opts).then(function(r){
       if(r.status===401){$('authBox').style.display='block';throw new Error(T().toastNeedAuth);}
       $('authBox').style.display='none';
@@ -1516,9 +1526,9 @@ PAGE_HTML = r"""<!doctype html>
 
   $('tokenSave').addEventListener('click',function(){
     var v=$('tokenInput').value.trim();
-    localStorage.setItem('tsb_token',v);
-    syncTokenCookie();
-    poll();
+    $('tokenInput').value='';
+    api('/api/login',{method:'POST',headers:{Authorization:'Bearer '+v}})
+      .then(function(){poll();}).catch(function(e){toast(e.message);});
   });
 
   $('serverUrl').addEventListener('click',function(){
@@ -1745,7 +1755,6 @@ PAGE_HTML = r"""<!doctype html>
       var start=Date.now();
       xhr.open('POST','/api/upload?name='+encodeURIComponent(file.name||'pasted.bin'),true);
       xhr.setRequestHeader('Content-Type','application/octet-stream');
-      var tok=getToken();if(tok)xhr.setRequestHeader('Authorization','Bearer '+tok);
       xhr.upload.onprogress=function(ev){
         if(ev.lengthComputable){
           var pct=Math.round((ev.loaded/ev.total)*100);

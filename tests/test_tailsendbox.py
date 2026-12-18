@@ -238,9 +238,26 @@ class TestHTTPService(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertNotIn("Python/", hdrs.get("Server", ""))
         note_id = json.loads(raw)["note"]["id"]
-        # Cookie auth
-        status, _, _ = self._req("GET", "/api/notes", headers={"Cookie": "tsb_token=secret-pin-42"})
+        self.assertEqual(self._req("GET", "/api/notes?token=secret-pin-42")[0], 401)
+        status, headers, _ = self._req("POST", "/api/login", headers=auth)
         self.assertEqual(status, 200)
+        cookie = headers["Set-Cookie"]
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+        self.assertNotIn("secret-pin-42", cookie)
+        session = {"Cookie": cookie.split(";")[0]}
+        self.assertEqual(self._req("GET", "/api/notes", headers=session)[0], 200)
+        (self.upload / "sample.txt").write_text("safe")
+        self.assertEqual(self._req("GET", "/inbox/sample.txt", headers=session)[2], b"safe")
+        from unittest.mock import patch
+        import time
+        with patch("time.time", return_value=time.time() + 9 * 3600):
+            self.assertEqual(self._req("GET", "/api/notes", headers=session)[0], 401)
+        self.cfg["auth_token"] = "new-secret"
+        self.assertEqual(self._req("GET", "/api/notes", headers=session)[0], 401)
+        self.cfg["auth_token"] = "secret-pin-42"
+        status, _, _ = self._req("GET", "/api/notes", headers={"Cookie": "tsb_token=secret-pin-42"})
+        self.assertEqual(status, 401)
         # X-Auth-Token auth
         status, _, _ = self._req("DELETE", f"/api/notes/{note_id}", headers={"X-Auth-Token": "secret-pin-42"})
         self.assertEqual(status, 200)
