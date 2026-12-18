@@ -1,4 +1,4 @@
-"""TailSendBox v3.0 self-contained Web UI (AirDrop/PairDrop/LocalSend inspired, zero external deps)."""
+"""TailSendBox v3.2.0 self-contained Web UI (zero external deps)."""
 from __future__ import annotations
 
 PAGE_HTML = r"""<!doctype html>
@@ -83,6 +83,7 @@ PAGE_HTML = r"""<!doctype html>
   .brand-txt{min-width:0}
   .brand-txt b{display:block;font-size:15.5px;letter-spacing:-.2px;line-height:1.15}
   .brand-txt small{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #hostBadge{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
   .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);flex:none;box-shadow:0 0 0 3px rgba(22,163,74,.2)}
   .dot.off{background:#f87171;box-shadow:0 0 0 3px rgba(248,113,113,.2)}
 
@@ -135,7 +136,7 @@ PAGE_HTML = r"""<!doctype html>
   }
   .incoming-banner.show{display:block;animation:fadeUp .2s ease-out}
 
-  /* PairDrop / AirDrop Device Stage */
+  /* Device Stage */
   .stage{
     position:relative;overflow:hidden;border-radius:22px;
     background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow);
@@ -354,7 +355,7 @@ PAGE_HTML = r"""<!doctype html>
   .modal-body video,.modal-body audio{max-width:100%;max-height:68vh}
   .qr-img{width:236px;height:236px;border-radius:14px;border:1px solid var(--line);background:#fff;padding:8px}
 
-  /* Sonner-Style 3-Layer Stacked Toasts */
+  /* 3-Layer Stacked Toasts */
   .toast-stack{
     position:fixed;left:50%;bottom:calc(82px + env(safe-area-inset-bottom));
     transform:translateX(-50%);z-index:150;width:min(92vw,380px);height:48px;pointer-events:none;
@@ -424,7 +425,7 @@ PAGE_HTML = r"""<!doctype html>
   @keyframes mascotBreath{0%,100%{transform:translateY(0)}50%{transform:translateY(-3.5px)}}
   @keyframes mascotJump{0%{transform:translateY(0) scale(1)}35%{transform:translateY(-12px) scale(1.06)}65%{transform:translateY(2px) scale(.95)}100%{transform:translateY(0) scale(1)}}
 
-  @media(max-width:720px){
+  @media(width < 860px){
     .nav-pills{display:none}
     .botbar{display:block}
     body{padding-bottom:calc(152px + env(safe-area-inset-bottom))}
@@ -436,8 +437,67 @@ PAGE_HTML = r"""<!doctype html>
     .mascot-bubble{max-width:196px;font-size:12px}
   }
   @media(prefers-reduced-motion:reduce){
-    *{animation:none !important;transition:none !important}
+    *,*::before,*::after{animation:none !important;transition:none !important}
   }
+  /* Bento dashboard shares live controls with the detail tabs. */
+  @media(min-width:860px){
+    .topbar-in,.wrap:has(#view-send.active){max-width:1240px}
+    .dashboard:has(#view-send.active){
+      display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);
+      grid-template-rows:auto 1fr;column-gap:18px;align-items:start
+    }
+    #view-send.active{grid-row:1/3}
+    #view-send.active~:is(#view-transfers,#view-clipboard){display:block;min-width:0}
+    #view-send.active~#view-clipboard .card+.card{display:none}
+    #view-send.active~#view-transfers .list{max-height:32vh;overflow:auto}
+    .stage{min-height:268px}
+    .peers-stage{min-height:154px;align-items:center}
+  }
+  body::before{
+    content:"";position:fixed;inset:0;pointer-events:none;z-index:-1;
+    background:radial-gradient(circle,var(--line) .9px,transparent 1px) 0 0/18px 18px,
+      radial-gradient(ellipse at 12% 85%,#14b8a61c,transparent 54%)
+  }
+  .card,.stage{
+    background:linear-gradient(145deg,#ffffff0e,transparent 45%),var(--surface);
+    box-shadow:inset 0 1px #ffffff38,var(--shadow);backdrop-filter:blur(14px)
+  }
+  @media(min-width:860px) and (pointer:fine) and (prefers-reduced-motion:no-preference){
+    .card:hover,.stage:hover{background:radial-gradient(320px at var(--x) var(--y),var(--accent-soft),transparent),var(--surface)}
+  }
+  .nav-pills,.botbar-in{position:relative;isolation:isolate}
+  :is(.nav-pills,.botbar-in)::before{
+    content:"";position:absolute;z-index:-1;top:var(--top);left:0;
+    height:var(--height);width:var(--width);transform:translateX(var(--left));
+    background:var(--card);border-radius:999px;box-shadow:0 2px 10px #33415522;
+    transition:transform .4s cubic-bezier(.18,1.35,.38,1),width .25s
+  }
+  .nav-pill.active,.bot-tab.active{background:transparent;box-shadow:none}
+  .botbar-in::before{background:var(--accent-soft)}
+  @property --orbit{syntax:"<angle>";inherits:false;initial-value:0deg}
+  @keyframes orbit{to{--orbit:360deg}}
+  .dropzone,.btn.primary{position:relative;overflow:hidden}
+  @supports (mask-composite:exclude){
+    :is(.peer-btn.drop-hover,.dropzone.drag,.send-bar.show,.stage:has(.drop-hover))::after{
+      content:"";position:absolute;inset:0;border-radius:inherit;padding:2px;pointer-events:none;
+      background:conic-gradient(from var(--orbit),transparent 45%,var(--accent2),var(--accent),transparent);
+      mask:linear-gradient(black 0 0) content-box,linear-gradient(black 0 0);mask-composite:exclude;
+      animation:orbit 2.6s linear infinite
+    }
+  }
+  .radar-ring.r2{background:conic-gradient(from var(--orbit),transparent 72%,var(--accent-soft));animation:orbit 7s linear infinite}
+  .btn.primary::before{content:"";position:absolute;inset:0;background:linear-gradient(110deg,transparent 35%,#ffffff59,transparent 65%);transform:translateX(-100%);pointer-events:none}
+  .btn.primary:hover::before{transform:translateX(100%);transition:transform .65s}
+  .progress-bar{background:linear-gradient(100deg,var(--accent),#22d3ee,var(--accent)) 0 0/200%;animation:flow 1.2s linear infinite}
+  @keyframes flow{to{background-position:-200% 0}}
+  .peer-avatar,.peer-btn,.btn{transition-timing-function:cubic-bezier(.2,1.5,.45,1)}
+  .peer-btn.finished .peer-avatar{background:var(--ok)}
+  .peer-btn.finished .peer-check{display:flex;background:var(--ok);animation:fadeUp .3s}
+  .staged-item :is(img,svg){width:36px;height:36px;object-fit:cover;border-radius:8px;flex:none;color:var(--accent)}
+  .send-summary{white-space:normal;overflow-wrap:anywhere}
+  #upBtn{flex:none}
+  #clearStage[hidden]{display:none}
+  body:has(.send-bar.show) .mascot{bottom:calc(166px + env(safe-area-inset-bottom))}
 </style>
 </head>
 <body>
@@ -490,7 +550,8 @@ PAGE_HTML = r"""<!doctype html>
     <div class="list" id="incomingList"></div>
   </section>
 
-  <!-- VIEW 1: SEND (AirDrop / PairDrop Stage) -->
+  <!-- VIEW 1: SEND (Device Stage) -->
+  <div class="dashboard">
   <section class="view active" id="view-send">
     <div class="stage">
       <div class="radar-ring r1" id="radar1"></div>
@@ -518,6 +579,7 @@ PAGE_HTML = r"""<!doctype html>
         <p id="upHint"></p>
         <input type="file" id="upFile" multiple style="display:none">
       </div>
+      <button class="btn ghost sm" hidden id="clearStage" data-i18n="pickClear"></button>
       <div class="staged-list" id="stagedList"></div>
     </div>
   </section>
@@ -612,6 +674,7 @@ PAGE_HTML = r"""<!doctype html>
       <div class="list" id="notes"></div>
     </div>
   </section>
+  </div>
 </main>
 
 <!-- Sticky Send Bar (shown when files are staged) -->
@@ -675,7 +738,7 @@ PAGE_HTML = r"""<!doctype html>
   var $=function(id){return document.getElementById(id);};
   var state={
     tab:'send', sub:'queue', filter:'all', query:'',
-    status:{}, files:[], incoming:[], notes:[], inbox:[],
+    status:null, files:[], incoming:[], notes:[], inbox:[],
     picked:null, uploading:false, peerProg:{}, prevPeerCount:0
   };
   var selectedFiles=[];
@@ -878,7 +941,7 @@ PAGE_HTML = r"""<!doctype html>
     };
   })();
 
-  // Sonner-style 3-layer stacked toast
+  // 3-layer stacked toast
   var toasts=[],toastPaused=false;
   function renderToasts(){
     var box=$('toastStack');if(!box)return;
@@ -916,7 +979,40 @@ PAGE_HTML = r"""<!doctype html>
   }
 
   // Tabs
+  function alignPills(){
+    document.querySelectorAll('[data-tab].active').forEach(function(b){
+      if(!b.offsetWidth)return;
+      var style=b.parentElement.style;
+      style.setProperty('--left',b.offsetLeft+'px');
+      style.setProperty('--top',b.offsetTop+'px');
+      style.setProperty('--width',b.offsetWidth+'px');
+      style.setProperty('--height',b.offsetHeight+'px');
+    });
+  }
+  if(window.ResizeObserver){
+    var observer=new ResizeObserver(alignPills);
+    document.querySelectorAll('[data-tab]').forEach(function(b){observer.observe(b);});
+  }
+  window.addEventListener('resize',alignPills);
+  document.addEventListener('pointermove',function(e){
+    if(reducedMotion||e.pointerType!=='mouse'||innerWidth<860)return;
+    var card=e.target.closest('.card,.stage');
+    if(!card)return;
+    var rect=card.getBoundingClientRect();
+    card.style.setProperty('--x',(e.clientX-rect.left)+'px');
+    card.style.setProperty('--y',(e.clientY-rect.top)+'px');
+  });
+  document.addEventListener('keydown',function(e){
+    if(e.defaultPrevented||e.repeat||e.isComposing||e.ctrlKey||e.metaKey||e.altKey||
+       e.target.isContentEditable||e.target.closest('input,textarea,select,[role=textbox]')||
+       $('modalBg').classList.contains('open'))return;
+    var tab={'1':'send','2':'transfers','3':'search','4':'clipboard','/':'search'}[e.key];
+    if(!tab)return;
+    e.preventDefault();switchTab(tab);
+    if(e.key==='/')$('rsQuery').focus();
+  });
   function switchTab(tab){
+
     state.tab=tab;
     Array.prototype.forEach.call(document.querySelectorAll('.view'),function(v){
       v.classList.toggle('active',v.id==='view-'+tab);
@@ -925,6 +1021,7 @@ PAGE_HTML = r"""<!doctype html>
       b.classList.toggle('active',b.getAttribute('data-tab')===tab);
     });
     updateSendBar();
+    alignPills();
     if(tab==='search'&&!rsState.loaded)runSearch();
   }
   $('topNav').addEventListener('click',function(e){var b=e.target.closest('[data-tab]');if(b)switchTab(b.getAttribute('data-tab'));});
@@ -945,7 +1042,13 @@ PAGE_HTML = r"""<!doctype html>
   document.documentElement.setAttribute('data-theme',savedTheme);
   $('themeBtn').addEventListener('click',function(){
     var next=document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark';
-    document.documentElement.setAttribute('data-theme',next);
+    function paint(){document.documentElement.setAttribute('data-theme',next);}
+    if(!reducedMotion&&document.startViewTransition){
+      document.startViewTransition(paint).ready.catch(function(err){
+        if(err.name!=='AbortError')throw err;
+      });
+    }
+    else paint();
     try{localStorage.setItem('tsb_theme',next);}catch(e){}
   });
   $('langBtn').addEventListener('click',function(){
@@ -968,7 +1071,7 @@ PAGE_HTML = r"""<!doctype html>
       var k=el.getAttribute('data-i18n-ph');if(d[k])el.placeholder=d[k];
     });
     if(!state.uploading)$('upHint').textContent=d.dropHint;
-    renderAll();
+    renderAll();alignPills();
   }
 
   // Modal
@@ -1016,6 +1119,7 @@ PAGE_HTML = r"""<!doctype html>
 
   // Peers Stage
   function availableTargets(){
+    if(!state.status)return [];
     var s=state.status||{},caller=s.caller||{},devs=s.devices||[],self=s.self||{};
     var cip=String(caller.ip4||''),cn=String(caller.name||'').toLowerCase(),ch=String(caller.hostname||'').toLowerCase();
     var out=[];
@@ -1045,7 +1149,7 @@ PAGE_HTML = r"""<!doctype html>
     }
     state.prevPeerCount=opts.length;
 
-    if(state.picked===null){
+    if(state.status&&state.picked===null){
       state.picked={};
       opts.forEach(function(o){if(o.online)state.picked[o.id]=true;});
     }
@@ -1083,6 +1187,8 @@ PAGE_HTML = r"""<!doctype html>
   });
   // Drag onto a specific device bubble with 24px magnetic attraction
   var reducedMotion=matchMedia('(prefers-reduced-motion:reduce)').matches;
+  var motionPref=matchMedia('(prefers-reduced-motion:reduce)');
+  if(motionPref.addEventListener)motionPref.addEventListener('change',function(e){reducedMotion=e.matches;});
   function clearMagnet(){
     Array.prototype.forEach.call($('peersStage').querySelectorAll('.peer-avatar'),function(av){
       av.style.setProperty('--mx','0px');av.style.setProperty('--my','0px');
@@ -1135,7 +1241,23 @@ PAGE_HTML = r"""<!doctype html>
 
   // Staged files & Sticky Send Bar
   var fileProg={};
+  var previews=new Map();
+  function releasePreviews(){
+    previews.forEach(function(url,file){
+      if(!selectedFiles.includes(file)){URL.revokeObjectURL(url);previews.delete(file);}
+    });
+  }
+  function fileIcon(f){
+    if(/^image\/(png|jpeg|gif|webp|avif|bmp)$/i.test(f.type)){
+      if(!previews.has(f))previews.set(f,URL.createObjectURL(f));
+      return '<img alt="" loading="lazy" src="'+esc(previews.get(f))+'">';
+    }
+    var ext=(f.name.match(/\.([a-z0-9]{1,5})$/i)||[])[1]||'FILE';
+    return '<svg viewBox="0 0 40 40" aria-hidden="true"><path d="M6 2H24L34 12V38H6Z M24 2V12H34" fill="var(--accent-soft)" stroke="currentColor"/><text x="20" y="28" text-anchor="middle" font-size="9" fill="currentColor">'+ext.toUpperCase()+'</text></svg>';
+  }
+  $('clearStage').onclick=function(){if(!state.uploading){selectedFiles=[];renderStaged();}};
   function stageFiles(files){
+    if(state.uploading){toast(curLang==='zh'?'请等待上传完成':'Wait for the upload to finish');return;}
     files.forEach(function(f){
       if(!f||!f.size){toast(T().toastSkipEmpty(f?f.name:'file'));return;}
       selectedFiles.push(f);
@@ -1143,11 +1265,13 @@ PAGE_HTML = r"""<!doctype html>
     renderStaged();
   }
   function renderStaged(){
+    releasePreviews();
+    $('clearStage').hidden=state.uploading||!selectedFiles.length;
     $('stagedList').innerHTML=selectedFiles.map(function(f,i){
       var st=fileProg[i];
       var badge=st!=null?'<span class="badge">'+(st==='ok'?'✓':(st==='fail'?'✗':st+'%'))+'</span>':'';
       var rm=state.uploading?'':'<button type="button" class="staged-rm" data-rm-idx="'+i+'" aria-label="Remove">×</button>';
-      return '<div class="staged-item"><span class="staged-name">'+esc(f.name)+'</span>'
+      return '<div class="staged-item">'+fileIcon(f)+'<span class="staged-name">'+esc(f.name)+'</span>'
         +badge+'<span class="staged-size">'+fmtSize(f.size)+'</span>'+rm+'</div>';
     }).join('');
     updateSendBar();
@@ -1158,6 +1282,7 @@ PAGE_HTML = r"""<!doctype html>
     renderStaged();
   });
   function updateSendBar(){
+    $('upBtn').disabled=!state.status||state.uploading;
     var show=state.tab==='send'&&(selectedFiles.length>0||state.uploading);
     $('sendBar').classList.toggle('show',show);
     if(!state.uploading){
@@ -1187,6 +1312,7 @@ PAGE_HTML = r"""<!doctype html>
     if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA'||el.isContentEditable))return;
     var cd=e.clipboardData;if(!cd||!cd.files||!cd.files.length)return;
     var files=Array.prototype.slice.call(cd.files);
+    if(state.uploading)return;
     stageFiles(files);
     if(state.tab!=='send')switchTab('send');
     toast(T().toastPasted(files.length));
@@ -1202,11 +1328,14 @@ PAGE_HTML = r"""<!doctype html>
       xhr.upload.onprogress=function(ev){
         if(ev.lengthComputable){
           var pct=Math.round((ev.loaded/ev.total)*100);
-          var spd=fmtSize(ev.loaded/Math.max(0.1,(Date.now()-start)/1000))+'/s';
+          var rate=ev.loaded*1000/Math.max(1,Date.now()-start);
+          var seconds=rate?Math.ceil((ev.total-ev.loaded)/rate):null;
+          var spd=fmtSize(rate)+'/s'+(seconds===null?'':(curLang==='zh'?' · 剩余 ':' · ETA ')+seconds+'s');
           $('upProgBar').style.width=pct+'%';
           $('sendSummary').textContent=T().uploadingFmt(idx+1,total,pct,spd);
           fileProg[idx]=pct;
-          renderStaged();
+          var badge=$('stagedList').children[idx].querySelector('.badge');
+          if(badge)badge.textContent=pct+'%';
           Mascot.setUploadProgress(selectedFiles.length,pct);
           targets.forEach(function(tid){state.peerProg[tid]=pct;});
           Array.prototype.forEach.call($('peersStage').querySelectorAll('.peer-btn'),function(b){
@@ -1218,14 +1347,19 @@ PAGE_HTML = r"""<!doctype html>
       };
       xhr.onload=function(){var ok=xhr.status>=200&&xhr.status<300;fileProg[idx]=ok?'ok':'fail';renderStaged();resolve(ok);};
       xhr.onerror=function(){fileProg[idx]='fail';renderStaged();resolve(false);};
+      fileProg[idx]=0;renderStaged();
+      $('upProgBar').style.width='0%';
       xhr.send(file);
     });
   }
   $('upBtn').addEventListener('click',function(){
+    if(!state.status||state.uploading)return;
     if(!selectedFiles.length){toast(T().toastSelectFirst);return;}
     var targets=selectedTargetList();
     if(availableTargets().length&&!targets.length){toast(T().toastNeedTarget);return;}
     var btn=this;btn.disabled=true;state.uploading=true;
+    $('view-send').inert=true;
+    renderStaged();
     $('upProgWrap').classList.add('show');
     var files=selectedFiles.slice(),ok=0,fail=0;
     files.reduce(function(p,f,i){
@@ -1236,7 +1370,14 @@ PAGE_HTML = r"""<!doctype html>
       else if(fail>0){SoundFX.error();}
       $('upProgWrap').classList.remove('show');$('upProgBar').style.width='0%';
       selectedFiles=[];fileProg={};state.peerProg={};state.uploading=false;btn.disabled=false;
-      renderStaged();renderStage();poll();
+      $('view-send').inert=false;
+      renderStaged();renderStage();
+      if(!fail){
+        $('peersStage').querySelectorAll('[data-peer-id]').forEach(function(b){
+          if(targets.includes(b.dataset.peerId))b.classList.add('finished');
+        });
+        setTimeout(poll,1000);
+      }else poll();
     });
   });
 
