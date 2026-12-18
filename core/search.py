@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import os
 import re
 import shlex
@@ -11,11 +12,18 @@ import time
 from pathlib import Path
 
 try:
-    from core.config import BASE_DIR
+    from core.config import BASE_DIR, CONFIG_PATH, DATA_DIR
 except ImportError:
-    from config import BASE_DIR
+    from config import BASE_DIR, CONFIG_PATH, DATA_DIR
 
-SKIP_DIRS = {
+# Always-blocked directory names (lowercase) — cannot be bypassed by config
+HARD_DENY_DIRS = {
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
     ".git",
     ".hg",
     ".svn",
@@ -26,9 +34,42 @@ SKIP_DIRS = {
     "$recycle.bin",
     "system volume information",
 }
-IGNORE_SUFFIXES = {".tmp", ".part", ".crdownload"}
-MAX_INDEX_FILES = 100_000
+
+# Always-blocked path fragment sequences (lowercase posix substrings)
+HARD_DENY_PATH_PARTS = (
+    "/appdata/local/microsoft/credentials",
+    "/appdata/roaming/microsoft/protect",
+    "/appdata/local/google/chrome",
+    "/appdata/local/microsoft/edge",
+    "/appdata/roaming/mozilla",
+)
+
+# Always-blocked filenames & extensions (lowercase)
+HARD_DENY_FILES = {
+    ".env",
+    "authorized_keys",
+    "known_hosts",
+    "credentials",
+    "login data",
+    "cookies",
+    "local state",
+    "web data",
+    "key4.db",
+    "logins.json",
+    "daemon.pid",
+}
+HARD_DENY_PREFIXES = (".env.", "id_rsa", "id_ed25519", "id_dsa", "id_ecdsa")
+HARD_DENY_SUFFIXES = {
+    ".pem", ".key", ".p12", ".pfx", ".kdbx", ".ovpn",
+    ".tmp", ".part", ".crdownload",
+}
+
+MAX_INDEX_FILES = 50_000
+MAX_SCAN_DEPTH = 20
+MAX_SCAN_SEC = 5.0
+MAX_QUERY_LEN = 200
 DEFAULT_CACHE_TTL_SEC = 60.0
+REINDEX_COOLDOWN_SEC = 3.0
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
 _SIZE_RE = re.compile(r"^size([<>]=?)(\d+(?:\.\d+)?)(b|k|kb|kib|m|mb|mib|g|gb|gib)?$", re.I)
@@ -52,6 +93,48 @@ def _is_reparse_or_symlink(path: Path) -> bool:
     if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
         return True
     return False
+
+
+def _is_internal_app_path(resolved: Path) -> bool:
+    """Never expose TailSendBox's own config.json or data/ directory."""
+    try:
+        cfg_res = CONFIG_PATH.resolve()
+        data_res = DATA_DIR.resolve()
+    except OSError:
+        return False
+    if resolved == cfg_res or resolved == data_res or data_res in resolved.parents:
+        return True
+    return False
+
+
+def _is_denied_dir(name: str, full_posix_lc: str, include_hidden: bool) -> bool:
+    low = name.casefold()
+    if low in HARD_DENY_DIRS:
+        return True
+    if not include_hidden and name.startswith("."):
+        return True
+    for frag in HARD_DENY_PATH_PARTS:
+        if frag in full_posix_lc:
+            return True
+    return False
+
+
+def _is_denied_file(name: str, include_hidden: bool) -> bool:
+    low = name.casefold()
+    if low in HARD_DENY_FILES:
+        return True
+    if any(low.startswith(p) for p in HARD_DENY_PREFIXES):
+        return True
+    suffix = Path(low).suffix
+    if suffix in HARD_DENY_SUFFIXES:
+        return True
+    if not include_hidden and name.startswith("."):
+        return True
+    return False
+
+
+def _stable_root_id(resolved: Path) -> str:
+    return hashlib.sha1(resolved.as_posix().casefold().encode("utf-8")).hexdigest()[:8]
 
 
 def resolve_search_roots(cfg: dict) -> list[dict]:
@@ -78,15 +161,18 @@ def resolve_search_roots(cfg: dict) -> list[dict]:
     roots: list[dict] = []
     seen_paths: set[str] = set()
     for name, path in entries:
+        # Reject UNC network shares to avoid hangs / SSRF
+        if str(path).startswith(("\\\\", "//")):
+            continue
         try:
             resolved = path.resolve()
         except OSError:
             continue
-        key = str(resolved).lower()
+        key = resolved.as_posix().casefold()
         if key in seen_paths or not resolved.is_dir():
             continue
         seen_paths.add(key)
-        roots.append({"id": str(len(roots)), "name": name, "path": resolved})
+        roots.append({"id": _stable_root_id(resolved), "name": name, "path": resolved})
     return roots
 
 
@@ -97,17 +183,31 @@ def resolve_search_file(cfg: dict, root_id: str, rel_path: str) -> Path | None:
     if root is None:
         return None
     root_dir: Path = root["path"]
+    include_hidden = bool(cfg.get("search_include_hidden", False))
+
     cleaned = str(rel_path or "").replace("\\", "/").lstrip("/")
-    parts = [p for p in cleaned.split("/") if p]
-    if not parts or any(p in (".", "..") for p in parts):
+    if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+        return None
+    parts = cleaned.split("/")
+    if any(not p or p in (".", "..") or ":" in p for p in parts):
         return None
 
-    # Walk every segment from root_dir to reject symlinks & Windows junctions mid-path.
+    # Enforce deny-list on every directory segment and the final filename
     cur = root_dir
-    for part in parts:
-        cur = cur / part
+    for seg in parts[:-1]:
+        cur = cur / seg
         if _is_reparse_or_symlink(cur):
             return None
+        if _is_denied_dir(seg, cur.as_posix().casefold(), include_hidden):
+            return None
+
+    filename = parts[-1]
+    if _is_denied_file(filename, include_hidden):
+        return None
+    cur = cur / filename
+    if _is_reparse_or_symlink(cur):
+        return None
+
     try:
         st = os.lstat(cur)
         if not stat.S_ISREG(st.st_mode):
@@ -116,12 +216,14 @@ def resolve_search_file(cfg: dict, root_id: str, rel_path: str) -> Path | None:
         resolved.relative_to(root_dir)
     except (OSError, ValueError):
         return None
+    if _is_internal_app_path(resolved):
+        return None
     return resolved
 
 
 def parse_query(query: str) -> dict:
     """Parse copyparty-style query: quoted phrases, size>10mb, after:YYYY-MM-DD, days:N, path:sub, ext:pdf."""
-    text = str(query or "").strip()
+    text = str(query or "").strip()[:MAX_QUERY_LEN]
     if not text:
         return {"terms": [], "path_terms": [], "exts": set(), "min_size": None, "max_size": None, "after_ts": None}
     try:
@@ -136,8 +238,8 @@ def parse_query(query: str) -> dict:
     max_size: int | None = None
     after_ts: float | None = None
 
-    for tok in tokens:
-        low = tok.lower()
+    for tok in tokens[:20]:
+        low = tok.casefold()
         m_size = _SIZE_RE.match(low)
         if m_size:
             op, num_s, unit = m_size.group(1), m_size.group(2), (m_size.group(3) or "")
@@ -185,26 +287,39 @@ def parse_query(query: str) -> dict:
 
 
 class RemoteFileIndex:
-    """In-memory scoped file index with TTL caching and symlink/junction/skip-dir guards."""
+    """Lock-free scanning file index with TTL, per-root quotas, deadlines, and deny-list."""
 
     def __init__(self, ttl_sec: float = DEFAULT_CACHE_TTL_SEC):
         self.ttl_sec = ttl_sec
         self._lock = threading.RLock()
+        self._building = False
+        self._built_mono: float = 0.0
         self._built_at: float = 0.0
         self._entries: list[dict] = []
         self._roots_key: tuple[str, ...] = ()
         self._truncated: bool = False
 
-    def _scan(self, roots: list[dict]) -> tuple[list[dict], bool]:
+    def _scan(self, roots: list[dict], include_hidden: bool) -> tuple[list[dict], bool]:
         entries: list[dict] = []
         truncated = False
+        if not roots:
+            return entries, False
+        deadline = time.monotonic() + MAX_SCAN_SEC
+        per_root_cap = max(5_000, MAX_INDEX_FILES // len(roots))
+
         for root in roots:
             root_id = root["id"]
             root_name = root["name"]
             root_path: Path = root["path"]
-            stack: list[Path] = [root_path]
+            root_count = 0
+            stack: list[tuple[Path, int]] = [(root_path, 0)]
             while stack:
-                current = stack.pop()
+                if time.monotonic() > deadline:
+                    truncated = True
+                    return entries, truncated
+                current, depth = stack.pop()
+                if depth > MAX_SCAN_DEPTH:
+                    continue
                 try:
                     with os.scandir(current) as it:
                         for entry in it:
@@ -213,59 +328,86 @@ class RemoteFileIndex:
                                 if entry.is_symlink() or _is_reparse_or_symlink(p):
                                     continue
                                 if entry.is_dir(follow_symlinks=False):
-                                    if entry.name.lower() in SKIP_DIRS:
+                                    if _is_denied_dir(entry.name, p.as_posix().casefold(), include_hidden):
                                         continue
-                                    stack.append(p)
+                                    if _is_internal_app_path(p.resolve()):
+                                        continue
+                                    stack.append((p, depth + 1))
                                 elif entry.is_file(follow_symlinks=False):
-                                    suffix = Path(entry.name).suffix.lower()
-                                    if suffix in IGNORE_SUFFIXES:
+                                    if _is_denied_file(entry.name, include_hidden):
+                                        continue
+                                    if _is_internal_app_path(p.resolve()):
                                         continue
                                     st = entry.stat(follow_symlinks=False)
                                     rel = p.relative_to(root_path).as_posix()
+                                    suffix = Path(entry.name).suffix.casefold()
                                     entries.append(
                                         {
                                             "root_id": root_id,
                                             "root_name": root_name,
                                             "rel_path": rel,
                                             "name": entry.name,
-                                            "name_lc": entry.name.lower(),
-                                            "rel_lc": rel.lower(),
+                                            "name_lc": entry.name.casefold(),
+                                            "rel_lc": rel.casefold(),
                                             "ext": suffix.lstrip("."),
                                             "size": st.st_size,
                                             "mtime": st.st_mtime,
                                         }
                                     )
-                                    if len(entries) >= MAX_INDEX_FILES:
+                                    root_count += 1
+                                    if root_count >= per_root_cap or len(entries) >= MAX_INDEX_FILES:
                                         truncated = True
-                                        return entries, truncated
+                                        break
                             except OSError:
                                 continue
                 except OSError:
                     continue
+                if root_count >= per_root_cap or len(entries) >= MAX_INDEX_FILES:
+                    break
         return entries, truncated
 
     def ensure_index(self, cfg: dict, force: bool = False) -> dict:
         roots = resolve_search_roots(cfg)
         roots_key = tuple(f"{r['id']}:{r['path']}" for r in roots)
-        now = time.time()
+        include_hidden = bool(cfg.get("search_include_hidden", False))
+        now_mono = time.monotonic()
+
         with self._lock:
+            has_snapshot = self._built_mono > 0 and self._roots_key == roots_key
+            if force and has_snapshot and (now_mono - self._built_mono) < REINDEX_COOLDOWN_SEC:
+                return self._meta_locked(roots)
             stale = (
                 force
-                or roots_key != self._roots_key
-                or (now - self._built_at) > self.ttl_sec
+                or not has_snapshot
+                or (now_mono - self._built_mono) > self.ttl_sec
             )
-            if stale:
-                entries, truncated = self._scan(roots)
-                self._entries = entries
-                self._roots_key = roots_key
-                self._built_at = time.time()
-                self._truncated = truncated
-            return {
-                "roots": [{"id": r["id"], "name": r["name"]} for r in roots],
-                "indexed_count": len(self._entries),
-                "truncated": self._truncated,
-                "built_at": self._built_at,
-            }
+            if not stale:
+                return self._meta_locked(roots)
+            if self._building and has_snapshot:
+                # Stale-while-revalidate: serve existing snapshot without blocking
+                return self._meta_locked(roots)
+            self._building = True
+
+        try:
+            entries, truncated = self._scan(roots, include_hidden)
+        finally:
+            with self._lock:
+                self._building = False
+        with self._lock:
+            self._entries = entries
+            self._roots_key = roots_key
+            self._built_mono = time.monotonic()
+            self._built_at = time.time()
+            self._truncated = truncated
+            return self._meta_locked(roots)
+
+    def _meta_locked(self, roots: list[dict]) -> dict:
+        return {
+            "roots": [{"id": r["id"], "name": r["name"]} for r in roots],
+            "indexed_count": len(self._entries),
+            "truncated": self._truncated,
+            "built_at": self._built_at,
+        }
 
     def search(
         self,
@@ -280,7 +422,7 @@ class RemoteFileIndex:
         parsed = parse_query(query)
         exts = set(parsed["exts"])
         for part in str(ext or "").split(","):
-            part = part.strip().lower().lstrip(".")
+            part = part.strip().casefold().lstrip(".")
             if part:
                 exts.add(part)
         root_filter = str(root_id or "").strip()

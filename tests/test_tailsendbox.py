@@ -339,9 +339,38 @@ class TestHTTPService(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(pdf_bytes, b"%PDF-1.4 sample")
 
-        # Traversal blocked
+        # Traversal & NTFS ADS & sensitive deny-list blocked
         status, _, _ = self._req("GET", f"/api/search/dl?root={item['root_id']}&path=../../etc/passwd")
         self.assertEqual(status, 404)
+        status, _, _ = self._req("GET", f"/api/search/dl?root={item['root_id']}&path=sub/report_2026.pdf:ads")
+        self.assertEqual(status, 404)
+
+        (docs / ".ssh").mkdir()
+        (docs / ".ssh" / "id_rsa").write_text("PRIVATE KEY", encoding="utf-8")
+        (docs / ".env").write_text("SECRET=1", encoding="utf-8")
+        (docs / "cert.pem").write_text("PEM", encoding="utf-8")
+        self._req("POST", "/api/search/reindex")
+        status, _, raw = self._req("GET", "/api/search?q=id_rsa")
+        self.assertEqual(json.loads(raw)["total_matched"], 0)
+        status, _, _ = self._req("GET", f"/api/search/dl?root={item['root_id']}&path=.ssh/id_rsa")
+        self.assertEqual(status, 404)
+        status, _, _ = self._req("GET", f"/api/search/dl?root={item['root_id']}&path=.env")
+        self.assertEqual(status, 404)
+        status, _, _ = self._req("GET", f"/api/search/dl?root={item['root_id']}&path=cert.pem")
+        self.assertEqual(status, 404)
+
+        # Stable root_id: adding another root before docs does not change docs's root_id
+        extra = self.root / "extra"
+        extra.mkdir()
+        self.cfg["search_roots"] = [
+            {"name": "Extra", "path": str(extra)},
+            {"name": "Docs", "path": str(docs)},
+        ]
+        status, _, pdf_bytes2 = self._req(
+            "GET", f"/api/search/dl?root={item['root_id']}&path={urllib.parse.quote(item['rel_path'])}"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(pdf_bytes2, b"%PDF-1.4 sample")
 
         # Enqueue matched file
         status, _, raw = self._req(
