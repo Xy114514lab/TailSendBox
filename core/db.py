@@ -61,6 +61,21 @@ class QueueDB:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_tasks_sig ON tasks(file_path, size, mtime)"
             )
+            # Safe additive migrations for v2.2 multi-target relay batches
+            existing_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            if "batch_id" not in existing_cols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''")
+            if "sender_device" not in existing_cols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN sender_device TEXT NOT NULL DEFAULT ''")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tasks_batch ON tasks(batch_id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tasks_target ON tasks(target_device, status)"
+            )
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS text_notes (
@@ -89,6 +104,8 @@ class QueueDB:
         mode: str = "auto",
         source: str = "manual",
         sha256: str = "",
+        batch_id: str = "",
+        sender_device: str = "",
     ) -> dict:
         path = Path(file_path)
         st = path.stat()
@@ -111,8 +128,9 @@ class QueueDB:
                 """
                 INSERT INTO tasks (
                     id, file_path, file_name, size, mtime, sha256, source,
-                    target_device, mode, status, created_at, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                    target_device, mode, status, created_at, updated_at,
+                    batch_id, sender_device
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     task_id,
@@ -127,12 +145,35 @@ class QueueDB:
                     "pending",
                     now,
                     now,
+                    str(batch_id or ""),
+                    str(sender_device or ""),
                 ),
             )
             self._conn.commit()
             return dict(
                 self._conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
             )
+
+    def count_file_refs(self, file_path: str | Path, exclude_task_id: str = "") -> int:
+        """Count how many other tasks still reference this backing file path."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM tasks WHERE file_path=? AND id!=?",
+                (str(file_path), str(exclude_task_id)),
+            ).fetchone()
+            return int(row["n"]) if row else 0
+
+    def list_tasks_for_target(self, aliases: list[str], include_done: bool = False) -> list[dict]:
+        """List tasks specifically addressed to any of the caller's device aliases."""
+        lowered = [str(a).strip().casefold() for a in aliases if str(a).strip()]
+        if not lowered:
+            return []
+        with self._lock:
+            rows = self.list_tasks(include_done=include_done)
+        return [
+            t for t in rows
+            if str(t.get("target_device") or "").strip().casefold() in lowered
+        ]
 
     def list_tasks(self, include_done: bool = True) -> list[dict]:
         with self._lock:

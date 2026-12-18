@@ -159,6 +159,11 @@ def cmd_send(args) -> int:
         return 1
 
     target_arg = args.to or str(cfg.get("default_target") or "all")
+    excludes = {
+        x.strip().casefold()
+        for x in str(getattr(args, "exclude", "") or "").split(",")
+        if x.strip()
+    }
     targets: list[str] = []
     if target_arg.lower() in ("all", "*"):
         status = get_status(cfg.get("tailscale_exe"))
@@ -166,12 +171,20 @@ def cmd_send(args) -> int:
             targets = [
                 str(item.get("name") or item.get("hostname"))
                 for item in resolve_target_devices(cfg, status)
-                if item.get("name") or item.get("hostname")
+                if (item.get("name") or item.get("hostname"))
+                and str(item.get("name") or item.get("hostname")).casefold() not in excludes
+                and str(item.get("hostname") or "").casefold() not in excludes
             ]
         if not targets:
             targets = ["all"]
     else:
-        targets = [target_arg]
+        targets = [
+            t.strip() for t in target_arg.split(",")
+            if t.strip() and t.strip().casefold() not in excludes
+        ]
+        if not targets:
+            print("[send] 目标设备均被排除，没有可发送目标")
+            return 1
 
     mode = args.mode or str(cfg.get("default_mode") or cfg.get("mode") or "auto").lower()
     source = (args.source or "manual").strip() or "manual"
@@ -421,7 +434,7 @@ def cmd_delete(args) -> int:
         if task is None:
             print(f"[delete] 找不到任务 {args.id}")
             return 1
-        removed = delete_task_file(task, cfg)
+        removed = delete_task_file(task, cfg, db=db)
         db.delete_task(args.id)
         print(
             f"[delete] 已删除 {args.id}（{'同时删除了文件' if removed else '仅删除任务记录，文件保留'}）"
@@ -439,7 +452,7 @@ def cmd_clear(args) -> int:
         files_deleted = 0
         if args.delete_files:
             for task in removed:
-                if delete_task_file(task, cfg):
+                if delete_task_file(task, cfg, db=db):
                     files_deleted += 1
         print(f"[clear] 已清理 {len(removed)} 条已完成记录（删除文件 {files_deleted} 个）")
     finally:
@@ -455,7 +468,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     send = sub.add_parser("send", help="把文件或目录加入发送队列")
     send.add_argument("paths", nargs="+", help="文件或目录路径")
-    send.add_argument("--to", default=None, help="目标设备名或 all（默认取配置）")
+    send.add_argument("--to", default=None, help="目标设备名（支持逗号分隔多设备，如 phoneA,phoneB）或 all")
+    send.add_argument("--exclude", default="", help="当 --to all 时排除的设备名（逗号分隔）")
     send.add_argument("--mode", choices=MODES, default=None,
                       help="推送模式：auto/localsend/taildrop/web（默认取配置）")
     send.add_argument("--source", default="manual",

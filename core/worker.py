@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 try:
@@ -10,6 +11,7 @@ try:
     from core.search import task_path_allowed
     from core.db import QueueDB
     from core.localsend import probe_device, send_file
+    from core.peer import get_or_create_node_id, probe_peer_node, send_file_to_peer
     from core.taildrop import send_via_taildrop
     from core.tailscale import get_status, resolve_target_devices
 except ImportError:
@@ -17,6 +19,7 @@ except ImportError:
     from search import task_path_allowed
     from db import QueueDB
     from localsend import probe_device, send_file
+    from peer import get_or_create_node_id, probe_peer_node, send_file_to_peer
     from taildrop import send_via_taildrop
     from tailscale import get_status, resolve_target_devices
 
@@ -36,6 +39,7 @@ class TailSendDaemon:
         self._online: dict[str, bool] = {}
         self._watcher_thread: threading.Thread | None = None
         self._pusher_thread: threading.Thread | None = None
+        self._fanout_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="tailsend-fanout")
 
     # ---------- lifecycle ----------
 
@@ -260,7 +264,25 @@ class TailSendDaemon:
         if mode == "auto" and not prefer_localsend:
             mode = "taildrop"
 
-        if mode in ("auto", "localsend"):
+        # PC-to-PC direct TailSendBox peer delivery when target runs TailSendBox
+        if mode == "auto" and ip:
+            peer_port = int(device.get("peer_port") or self.cfg.get("port") or 53318)
+            self_node = get_or_create_node_id()
+            p_probe = probe_peer_node(ip, port=peer_port, timeout=1.0)
+            if p_probe.get("reachable") and p_probe["info"].get("node_id") != self_node:
+                p_token = str(device.get("peer_token") or self.cfg.get("peer_token") or self.cfg.get("auth_token") or "")
+                result = send_file_to_peer(
+                    ip,
+                    file_path,
+                    file_name,
+                    port=peer_port,
+                    origin_node=self_node,
+                    msg_id=f"task-{task_id}",
+                    peer_token=p_token,
+                )
+                used = "peer"
+
+        if result is None and mode in ("auto", "localsend"):
             if ip:
                 try:
                     probe = probe_device(ip, port=port, timeout=2.0)
@@ -336,6 +358,14 @@ class TailSendDaemon:
         if task is None:
             return {"ok": False, "error": "task not found"}
         return self._push_task(task, channel=channel, force=True)
+
+    def trigger_fanout_async(self, task_ids: list[str], channel: str = "auto") -> None:
+        """Dispatch multiple independent target tasks concurrently on the bounded fanout pool."""
+        for tid in task_ids:
+            try:
+                self._fanout_pool.submit(self.trigger_push, tid, channel)
+            except RuntimeError:
+                pass
 
     def _push_loop(self) -> None:
         interval = max(1.0, float(self.cfg.get("poll_interval_sec") or 5))

@@ -269,7 +269,7 @@ class TestHTTPService(unittest.TestCase):
         self.db.add_task(sample, "phone", mode="web")
         status, hdrs, raw = self._req("GET", "/api/files")
         self.assertEqual(status, 200)
-        self.assertEqual(hdrs.get("Server"), "TailSendBox/2.1")
+        self.assertEqual(hdrs.get("Server"), "TailSendBox/2.2")
         items = json.loads(raw)
         self.assertEqual(len(items), 1)
         self.assertNotIn("file_path", items[0])
@@ -407,6 +407,94 @@ class TestHTTPService(unittest.TestCase):
             self.assertNotIn(b'"file_path"', marked)
         self.cfg["search_roots"] = []
         self.assertEqual(self._req("GET", "/dl/" + task_id)[0], 404)
+
+    def test_v22_multi_target_relay_refcount_and_peer_antiloop(self):
+        # Configure two authorized mock devices for the test
+        self.cfg["devices"] = [
+            {"name": "phoneA", "hostname": "phoneA", "ip4": "100.64.0.10", "enabled": True},
+            {"name": "phoneB", "hostname": "phoneB", "ip4": "100.64.0.11", "enabled": True},
+        ]
+        # 1. Multi-target upload creates 1 shared file + 2 tasks in same batch
+        payload = b"shared-mesh-payload-xyz"
+        status, _, raw = self._req(
+            "POST",
+            "/api/upload?name=mesh.txt&targets=phoneA,phoneB",
+            body=payload,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(status, 200)
+        info = json.loads(raw)
+        self.assertTrue(info["ok"])
+        self.assertTrue(info["batch_id"])
+        self.assertEqual(len(info["relay_tasks"]), 2)
+        t1_id = info["relay_tasks"][0]["id"]
+        t2_id = info["relay_tasks"][1]["id"]
+        backing = Path(self.db.get_task(t1_id)["file_path"])
+        self.assertTrue(backing.is_file())
+
+        # 2. Deleting first target task must NOT delete shared backing file
+        status, _, _ = self._req(
+            "POST",
+            f"/api/mark/{t1_id}",
+            body=json.dumps({"action": "delete"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(backing.is_file())
+
+        # 3. Deleting last target task removes shared backing file
+        status, _, _ = self._req(
+            "POST",
+            f"/api/mark/{t2_id}",
+            body=json.dumps({"action": "delete"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(backing.exists())
+
+        # 4. /api/node + /api/peer/recv anti-loop & msg_id deduplication
+        status, _, raw = self._req("GET", "/api/node")
+        self.assertEqual(status, 200)
+        node_id = json.loads(raw)["node_id"]
+        self.assertTrue(node_id)
+
+        # Origin == self -> 409 loop rejected
+        status, _, _ = self._req(
+            "POST",
+            "/api/peer/recv?name=loop.txt",
+            body=b"abc",
+            headers={"X-TSB-Origin": node_id, "X-TSB-Hop": "0", "X-TSB-Msg-Id": "m1"},
+        )
+        self.assertEqual(status, 409)
+
+        # Hop >= 1 -> 409 loop rejected
+        status, _, _ = self._req(
+            "POST",
+            "/api/peer/recv?name=hop.txt",
+            body=b"abc",
+            headers={"X-TSB-Origin": "remote-node-1", "X-TSB-Hop": "1", "X-TSB-Msg-Id": "m2"},
+        )
+        self.assertEqual(status, 409)
+
+        # Valid peer receive + idempotent dedup on retry
+        status, _, raw = self._req(
+            "POST",
+            "/api/peer/recv?name=from_pc2.txt",
+            body=b"hello-from-pc2",
+            headers={"X-TSB-Origin": "remote-node-1", "X-TSB-Hop": "0", "X-TSB-Msg-Id": "msg-uniq-1"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual((self.upload / "from_pc2.txt").read_bytes(), b"hello-from-pc2")
+
+        status, _, raw = self._req(
+            "POST",
+            "/api/peer/recv?name=from_pc2.txt",
+            body=b"hello-from-pc2",
+            headers={"X-TSB-Origin": "remote-node-1", "X-TSB-Hop": "0", "X-TSB-Msg-Id": "msg-uniq-1"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(raw).get("dedup"))
+        self.assertFalse((self.upload / "from_pc2_1.txt").exists())
 
 
 class TestZipBundler(unittest.TestCase):

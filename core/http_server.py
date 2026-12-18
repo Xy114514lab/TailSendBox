@@ -9,10 +9,12 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,17 +22,19 @@ from pathlib import Path
 try:
     from core.config import BASE_DIR, DATA_DIR
     from core.localsend import send_text
+    from core.peer import get_or_create_node_id
     from core.qr import render_svg as render_qr_svg
     from core.search import RemoteFileIndex, resolve_search_file, task_path_allowed, _is_reparse_or_symlink
     from core.taildrop import receive_via_taildrop
-    from core.tailscale import get_status, resolve_target_devices
+    from core.tailscale import get_status, identify_client_device, resolve_target_devices
 except ImportError:
     from config import BASE_DIR, DATA_DIR
     from localsend import send_text
+    from peer import get_or_create_node_id
     from qr import render_svg as render_qr_svg
     from search import RemoteFileIndex, resolve_search_file, task_path_allowed, _is_reparse_or_symlink
     from taildrop import receive_via_taildrop
-    from tailscale import get_status, resolve_target_devices
+    from tailscale import get_status, identify_client_device, resolve_target_devices
 
 
 STREAM_CHUNK = 256 * 1024
@@ -124,9 +128,15 @@ def unique_path(directory: Path, name: str) -> Path:
     return directory / f"{stem}_{int(time.time())}{suffix}"
 
 
-def delete_task_file(task: dict, cfg: dict) -> bool:
-    """Remove the backing file only when it lives inside outbox/upload dirs."""
+def delete_task_file(task: dict, cfg: dict, db=None) -> bool:
+    """Remove the backing file only when it lives inside outbox/upload dirs and has no other active task refs."""
     cfg = cfg or {}
+    if db is not None and task.get("file_path"):
+        try:
+            if db.count_file_refs(task["file_path"], exclude_task_id=str(task.get("id") or "")) > 0:
+                return False
+        except Exception:
+            return False
     roots = []
     for key in ("outbox_dir", "upload_dir"):
         raw = cfg.get(key)
@@ -158,6 +168,9 @@ class HTTPContext:
         self.port = port
         self.search_index = RemoteFileIndex()
         self.session_key = secrets.token_bytes(32)
+        self.node_id = get_or_create_node_id()
+        self._peer_msg_lock = threading.Lock()
+        self._peer_seen_msgs: dict[str, float] = {}
 
 
 class TailSendHTTPServer(ThreadingHTTPServer):
@@ -170,7 +183,7 @@ class TailSendHTTPServer(ThreadingHTTPServer):
 
 
 class TailSendRequestHandler(BaseHTTPRequestHandler):
-    server_version = "TailSendBox/2.1"
+    server_version = "TailSendBox/2.2"
     protocol_version = "HTTP/1.1"
 
     # ---------- plumbing ----------
@@ -337,6 +350,19 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
                 {"Cache-Control": "no-store"},
             )
             return
+        if path == "/api/node":
+            if not self._guard(require_auth=False):
+                return
+            self._send_json(
+                200,
+                {
+                    "node_id": self.app.node_id,
+                    "name": str(self.app.cfg.get("sender_alias") or "TailSendBox"),
+                    "version": "2.2",
+                    "proto": 1,
+                },
+            )
+            return
         if not self._guard():
             return
         if path == "/api/status":
@@ -347,6 +373,8 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
                 for task in self.app.db.list_tasks(include_done=True)
             ]
             self._send_json(200, public_tasks)
+        elif path == "/api/incoming":
+            self._api_incoming()
         elif path == "/api/notes":
             self._send_json(200, self.app.db.list_notes(limit=50))
         elif path == "/api/inbox":
@@ -398,6 +426,8 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
             self._api_mark(path[len("/api/mark/"):])
         elif path == "/api/upload":
             self._api_upload()
+        elif path == "/api/peer/recv":
+            self._api_peer_recv()
         elif path == "/api/notes":
             self._api_add_note()
         elif path.startswith("/api/notes/delete/"):
@@ -428,16 +458,23 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
 
     # ---------- status, qr & inbox ----------
 
+    def _caller_device(self, ts: dict | None = None) -> dict | None:
+        ts_data = ts if ts is not None else get_status(self.app.cfg.get("tailscale_exe"))
+        client = self.client_address[0] if self.client_address else ""
+        return identify_client_device(client, ts_data, self.app.cfg)
+
     def _api_status(self) -> None:
         ctx = self.app
         ts = get_status(ctx.cfg.get("tailscale_exe"))
         devices = resolve_target_devices(ctx.cfg, ts) if ts.get("ok") else []
+        caller = self._caller_device(ts)
         host = self.headers.get("Host") or f"127.0.0.1:{ctx.port}"
         server_url = f"http://{ctx.ts_ip}:{ctx.port}" if ctx.ts_ip else f"http://{host}"
         self._send_json(
             200,
             {
                 "self": ts.get("self", {}),
+                "caller": caller or {},
                 "devices": devices,
                 "stats": ctx.db.stats(),
                 "server_url": server_url,
@@ -446,6 +483,21 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
                 "auth_required": bool(str(ctx.cfg.get("auth_token") or "").strip()),
             },
         )
+
+    def _api_incoming(self) -> None:
+        """List relay/queue tasks specifically addressed to the calling device."""
+        caller = self._caller_device()
+        if not caller:
+            self._send_json(200, [])
+            return
+        aliases = [
+            caller.get("name"),
+            caller.get("hostname"),
+            caller.get("ip4"),
+            "__self__" if caller.get("is_self") else "",
+        ]
+        tasks = self.app.db.list_tasks_for_target([a for a in aliases if a], include_done=False)
+        self._send_json(200, tasks)
 
     def _api_qr(self) -> None:
         text = (self._query_params().get("text") or [""])[0].strip()
@@ -781,7 +833,7 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         elif action == "retry":
             db.reset_for_manual_retry(task_id)
         elif action == "delete":
-            delete_task_file(task, self.app.cfg)
+            delete_task_file(task, self.app.cfg, db=db)
             db.delete_task(task_id)
         else:
             self._send_json(400, {"error": "action must be delivered|retry|delete"})
@@ -795,7 +847,7 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         files_deleted = 0
         if delete_files:
             for task in removed:
-                if delete_task_file(task, self.app.cfg):
+                if delete_task_file(task, self.app.cfg, db=self.app.db):
                     files_deleted += 1
         self._send_json(
             200,
@@ -863,6 +915,136 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         )
         self._send_json(200 if result.get("ok") else 502, result)
 
+    def _outbox_dir(self) -> Path:
+        return Path(self.app.cfg.get("outbox_dir") or (BASE_DIR / "outbox")).resolve()
+
+    def _resolve_relay_targets(self, raw_targets: str) -> tuple[bool, list[str], str]:
+        """Parse targets query param into (save_to_pc_inbox, peer_target_names, sender_name)."""
+        ts = get_status(self.app.cfg.get("tailscale_exe"))
+        caller = self._caller_device(ts) or {}
+        sender_name = str(caller.get("name") or caller.get("hostname") or "web")
+        caller_ids = {
+            str(x).strip().casefold()
+            for x in (caller.get("name"), caller.get("hostname"), caller.get("ip4"))
+            if x
+        }
+        tokens = [t.strip() for t in str(raw_targets or "").split(",") if t.strip()]
+        if not tokens:
+            return True, [], sender_name
+
+        authorized = resolve_target_devices(self.app.cfg, ts) if ts.get("ok") else []
+        auth_map: dict[str, str] = {}
+        for dev in authorized:
+            canonical = str(dev.get("name") or dev.get("hostname") or "").strip()
+            if not canonical:
+                continue
+            for alias in (dev.get("name"), dev.get("hostname"), dev.get("ip4")):
+                if alias:
+                    auth_map[str(alias).strip().casefold()] = canonical
+
+        save_pc = False
+        peers: list[str] = []
+        for tok in tokens:
+            low = tok.casefold()
+            if low in ("__self__", "pc", "host"):
+                if not caller.get("is_self"):
+                    save_pc = True
+                continue
+            if low in ("all", "*"):
+                if not caller.get("is_self"):
+                    save_pc = True
+                for dev in authorized:
+                    canonical = str(dev.get("name") or dev.get("hostname") or "").strip()
+                    if not canonical:
+                        continue
+                    dev_ids = {
+                        str(x).strip().casefold()
+                        for x in (dev.get("name"), dev.get("hostname"), dev.get("ip4"))
+                        if x
+                    }
+                    if dev_ids & caller_ids:
+                        continue
+                    peers.append(canonical)
+                continue
+            matched = auth_map.get(low)
+            if matched and matched.casefold() not in caller_ids:
+                peers.append(matched)
+            elif not auth_map and low not in caller_ids:
+                peers.append(tok)
+
+        dedup_peers = list(dict.fromkeys(peers))
+        if not save_pc and not dedup_peers:
+            save_pc = True
+        return save_pc, dedup_peers, sender_name
+
+    def _api_peer_recv(self) -> None:
+        """Direct PC-to-PC receive endpoint with anti-loop and msg_id deduplication."""
+        origin = (self.headers.get("X-TSB-Origin") or "").strip()
+        if origin and origin == self.app.node_id:
+            self._send_json(409, {"error": "loop rejected: origin matches self node"})
+            return
+        try:
+            hop = int((self.headers.get("X-TSB-Hop") or "0").strip())
+        except ValueError:
+            self._send_json(400, {"error": "invalid hop header"})
+            return
+        if hop >= 1:
+            self._send_json(409, {"error": "loop rejected: hop limit exceeded"})
+            return
+        msg_id = (self.headers.get("X-TSB-Msg-Id") or "").strip()
+        now = time.time()
+        if msg_id:
+            with self.app._peer_msg_lock:
+                for k in [k for k, ts in self.app._peer_seen_msgs.items() if now - ts > 1800]:
+                    self.app._peer_seen_msgs.pop(k, None)
+                if msg_id in self.app._peer_seen_msgs:
+                    self._send_json(200, {"ok": True, "dedup": True, "msg_id": msg_id})
+                    return
+
+        max_bytes = self._max_upload_bytes()
+        length = self._content_length(max_bytes)
+        if length is None:
+            self.close_connection = True
+            self._send_json(413, {"error": "upload too large"}, extra={"Connection": "close"})
+            return
+        if length == 0:
+            self._send_json(400, {"error": "empty upload"})
+            return
+
+        qs_name = (self._query_params().get("name") or [""])[0]
+        name = safe_filename(qs_name or self.headers.get("X-File-Name", "") or "peer_upload.bin")
+        upload_dir = self._upload_dir()
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        target = unique_path(upload_dir, name)
+        tmp_path = upload_dir / f".{target.name}.{os.getpid()}.{int(time.time() * 1000)}.part"
+        written = 0
+        try:
+            with tmp_path.open("wb") as fh:
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(STREAM_CHUNK, remaining))
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    written += len(chunk)
+                    remaining -= len(chunk)
+            if written != length:
+                tmp_path.unlink(missing_ok=True)
+                self.close_connection = True
+                self._send_json(400, {"error": "incomplete upload stream"}, extra={"Connection": "close"})
+                return
+            tmp_path.replace(target)
+        except OSError:
+            tmp_path.unlink(missing_ok=True)
+            self._send_json(500, {"error": "operation failed"})
+            return
+
+        if msg_id:
+            with self.app._peer_msg_lock:
+                self.app._peer_seen_msgs[msg_id] = time.time()
+        print(f"[http] peer received ({written} bytes)", flush=True)
+        self._send_json(200, {"ok": True, "name": target.name, "size": written, "msg_id": msg_id})
+
     def _api_upload(self) -> None:
         max_bytes = self._max_upload_bytes()
         length = self._content_length(max_bytes)
@@ -878,9 +1060,15 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "empty upload"})
             return
 
+        qs = self._query_params()
+        raw_targets = (qs.get("targets") or [""])[0]
+        save_pc, peer_targets, sender_name = self._resolve_relay_targets(raw_targets)
+
         content_type = self.headers.get("Content-Type") or ""
         upload_dir = self._upload_dir()
-        upload_dir.mkdir(parents=True, exist_ok=True)
+        outbox_dir = self._outbox_dir()
+        primary_dir = outbox_dir if peer_targets else upload_dir
+        primary_dir.mkdir(parents=True, exist_ok=True)
 
         if content_type.lower().startswith("multipart/form-data"):
             if length > 64 * 1024 * 1024:
@@ -897,19 +1085,19 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "invalid or empty multipart body"})
                 return
             name = safe_filename(filename or "upload.bin")
-            target = unique_path(upload_dir, name)
+            target = unique_path(primary_dir, name)
             try:
                 target.write_bytes(payload)
-            except OSError as exc:
+            except OSError:
                 self._send_json(500, {"error": "operation failed"})
                 return
             written = len(payload)
         else:
-            qs_name = self._query_params().get("name", [""])[0]
+            qs_name = (qs.get("name") or [""])[0]
             raw_name = qs_name or self.headers.get("X-File-Name", "")
             name = safe_filename(raw_name or "upload.bin")
-            target = unique_path(upload_dir, name)
-            tmp_path = upload_dir / f".{target.name}.{os.getpid()}.{int(time.time() * 1000)}.part"
+            target = unique_path(primary_dir, name)
+            tmp_path = primary_dir / f".{target.name}.{os.getpid()}.{int(time.time() * 1000)}.part"
             written = 0
             try:
                 with tmp_path.open("wb") as fh:
@@ -927,18 +1115,48 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(400, {"error": "incomplete upload stream"}, extra={"Connection": "close"})
                     return
                 tmp_path.replace(target)
-            except OSError as exc:
+            except OSError:
                 tmp_path.unlink(missing_ok=True)
                 self._send_json(500, {"error": "operation failed"})
                 return
 
-        print(f"[http] uploaded ({written} bytes)", flush=True)
+        if peer_targets and save_pc:
+            upload_dir.mkdir(parents=True, exist_ok=True)
+            inbox_copy = unique_path(upload_dir, target.name)
+            try:
+                shutil.copy2(target, inbox_copy)
+            except OSError:
+                pass
+
+        batch_id = ""
+        created_tasks: list[dict] = []
+        if peer_targets:
+            batch_id = uuid.uuid4().hex[:8]
+            mode = str(self.app.cfg.get("default_mode") or self.app.cfg.get("mode") or "auto").lower()
+            source_tag = f"relay:{sender_name}"[:32]
+            for dest in peer_targets:
+                task = self.app.db.add_task(
+                    target,
+                    dest,
+                    mode=mode,
+                    source=source_tag,
+                    batch_id=batch_id,
+                    sender_device=sender_name,
+                )
+                created_tasks.append({"id": task["id"], "target": dest})
+            if self.app.daemon is not None and created_tasks:
+                self.app.daemon.trigger_fanout_async([t["id"] for t in created_tasks], channel="auto")
+
+        print(f"[http] uploaded ({written} bytes, relay={len(created_tasks)})", flush=True)
         self._send_json(
             200,
             {
                 "ok": True,
                 "name": target.name,
                 "size": written,
+                "saved_to_pc": save_pc,
+                "batch_id": batch_id,
+                "relay_tasks": created_tasks,
             },
         )
 
@@ -1181,6 +1399,13 @@ PAGE_HTML = r"""<!doctype html>
     </div>
   </section>
 
+  <section id="incomingSec" style="display:none">
+    <div class="card" style="border-color:var(--accent)">
+      <h2 class="title"><span data-i18n="incomingTitle">发给我的文件</span> <small id="incomingCount"></small></h2>
+      <div class="inbox-list" id="incomingList"></div>
+    </div>
+  </section>
+
   <section>
     <div class="card">
       <h2 class="title"><span data-i18n="devicesTitle">Tailscale 设备</span> <small id="devCount"></small></h2>
@@ -1226,7 +1451,12 @@ PAGE_HTML = r"""<!doctype html>
 
   <section class="grid2">
     <div class="card">
-      <h2 class="title"><span data-i18n="uploadTitle">上传到电脑</span> <small data-i18n="uploadSub">拖拽 / 粘贴截图 · 流式落盘</small></h2>
+      <h2 class="title"><span data-i18n="uploadTitle">发送文件到任意设备</span> <small data-i18n="uploadSub">支持 1 对多勾选 / 全选 · 流式落盘</small></h2>
+      <div class="devices" id="targetPicker" style="margin-bottom:10px"></div>
+      <div class="row" style="margin-top:0;margin-bottom:10px">
+        <button class="btn ghost sm" type="button" id="pickAllBtn" data-i18n="pickAll">全选其余设备</button>
+        <button class="btn ghost sm" type="button" id="pickClearBtn" data-i18n="pickClear">清空选择</button>
+      </div>
       <div class="dropzone" id="dropzone">
         <strong data-i18n="dropTitle">点击选择、拖放文件，或按 Ctrl+V 粘贴截图</strong>
         <p id="upHint"></p>
@@ -1298,7 +1528,7 @@ PAGE_HTML = r"""<!doctype html>
 (function(){
   'use strict';
   var $=function(id){return document.getElementById(id);};
-  var state={files:[],notes:[],inbox:[],status:{},filter:'all',query:'',uploading:false};
+  var state={files:[],incoming:[],notes:[],inbox:[],status:{},filter:'all',query:'',uploading:false,pickedTargets:null};
   var selectedFiles=[];
 
   var I18N={
@@ -1315,7 +1545,11 @@ PAGE_HTML = r"""<!doctype html>
       rsMetaFmt:function(m,tot){return '命中 '+m+' / 索引 '+tot+' 个文件';},
       rsPush:'加入推送', rsReindexed:function(n){return '索引已更新（共 '+n+' 个文件）';},
       rsQueued:'已加入推送队列',
-      uploadTitle:'上传到电脑', uploadSub:'拖拽 / Ctrl+V 粘贴截图 · 流式落盘',
+      uploadTitle:'发送文件到任意设备', uploadSub:'1对多勾选 / 全选 · 拖拽或 Ctrl+V 粘贴',
+      incomingTitle:'发给我的文件', incomingFrom:'来自', confirmRecv:'确认收到',
+      pickAll:'全选其余设备', pickClear:'清空选择', pickHostPc:'本机电脑 (收件箱)',
+      pickNeedTarget:'请至少勾选一个目标设备',
+      callerLabel:function(n){return '当前访问设备：'+n;},
       dropTitle:'点击选择、拖放文件，或按 Ctrl+V 粘贴截图',
       dropHint:'支持多文件流式上传，不占内存',
       selectedHint:function(n){return '待上传队列：已选 '+n+' 个文件（点下方开始上传）';},
@@ -1370,7 +1604,11 @@ PAGE_HTML = r"""<!doctype html>
       rsMetaFmt:function(m,tot){return m+' matched / '+tot+' indexed';},
       rsPush:'Queue & Push', rsReindexed:function(n){return 'Index refreshed ('+n+' files)';},
       rsQueued:'Added to transfer queue',
-      uploadTitle:'Upload to PC', uploadSub:'Drop / Ctrl+V paste · Streaming',
+      uploadTitle:'Send to Any Device(s)', uploadSub:'1-to-many / broadcast · Drop or Ctrl+V',
+      incomingTitle:'Incoming for Me', incomingFrom:'From', confirmRecv:'Confirm Received',
+      pickAll:'Select All Others', pickClear:'Clear', pickHostPc:'Host PC (Inbox)',
+      pickNeedTarget:'Select at least one target device',
+      callerLabel:function(n){return 'This device: '+n;},
       dropTitle:'Click, drop files here, or press Ctrl+V to paste screenshots',
       dropHint:'Multi-file streaming upload with low memory usage',
       selectedHint:function(n){return 'Staged: '+n+' file(s) ready to upload';},
@@ -1452,7 +1690,7 @@ PAGE_HTML = r"""<!doctype html>
     if(!state.uploading){
       $('upHint').textContent=selectedFiles.length?dict.selectedHint(selectedFiles.length):dict.dropHint;
     }
-    renderStatus();renderFiles();renderNotes();renderInbox();renderSearch();
+    renderStatus();renderIncoming();renderTargetPicker();renderFiles();renderNotes();renderInbox();renderSearch();
   }
   $('langBtn').addEventListener('click',function(){
     var order=['auto','zh','en'];
@@ -1554,11 +1792,89 @@ PAGE_HTML = r"""<!doctype html>
         +'<div><b>'+esc(x.name||x.hostname)+'</b><br><span>'
         +esc(x.ip4||d.noIp)+' · '+esc(x.os||d.unknownOs)+'</span></div></div>';
     }).join(''):'<div class="empty">'+esc(d.noDevices)+'</div>';
+    var order=['total','pending','sending','delivered','failed'];
     var keys=['total','pending','sending','delivered','failed'];
     $('stats').innerHTML=keys.map(function(k,i){
       return '<div class="stat s'+i+'"><b>'+(st[k]||0)+'</b><span>'+esc(d.stats[i])+'</span></div>';
     }).join('');
+    renderTargetPicker();
   }
+
+  function availableTargets(){
+    var s=state.status||{},caller=s.caller||{},devs=s.devices||[],self=s.self||{};
+    var callerIp=String(caller.ip4||''),callerName=String(caller.name||'').toLowerCase(),callerHost=String(caller.hostname||'').toLowerCase();
+    var out=[];
+    if(!caller.is_self){
+      out.push({id:'__self__',label:(self.hostname?self.hostname+' · ':'')+T().pickHostPc,online:true});
+    }
+    devs.forEach(function(dev){
+      var name=String(dev.name||dev.hostname||'');
+      if(!name)return;
+      if((callerIp&&dev.ip4===callerIp)||(callerName&&name.toLowerCase()===callerName)||(callerHost&&String(dev.hostname||'').toLowerCase()===callerHost))return;
+      out.push({id:name,label:name+(dev.online?'':' ('+T().offline+')'),online:!!dev.online});
+    });
+    return out;
+  }
+
+  function renderTargetPicker(){
+    var opts=availableTargets();
+    if(state.pickedTargets===null){
+      state.pickedTargets={};
+      opts.forEach(function(o){if(o.online)state.pickedTargets[o.id]=true;});
+    }
+    $('targetPicker').innerHTML=opts.length?opts.map(function(o){
+      var checked=state.pickedTargets[o.id]?' checked':'';
+      return '<label class="dev" style="cursor:pointer"><input type="checkbox" data-pick-id="'+esc(o.id)+'"'+checked+'>'
+        +'<span class="dot'+(o.online?'':' off')+'"></span><b>'+esc(o.label)+'</b></label>';
+    }).join(''):'<div class="empty">'+esc(T().noDevices)+'</div>';
+  }
+
+  $('targetPicker').addEventListener('change',function(e){
+    var cb=e.target.closest('input[data-pick-id]');if(!cb)return;
+    if(!state.pickedTargets)state.pickedTargets={};
+    state.pickedTargets[cb.getAttribute('data-pick-id')]=!!cb.checked;
+  });
+  $('pickAllBtn').addEventListener('click',function(){
+    state.pickedTargets={};
+    availableTargets().forEach(function(o){state.pickedTargets[o.id]=true;});
+    renderTargetPicker();
+  });
+  $('pickClearBtn').addEventListener('click',function(){
+    state.pickedTargets={};
+    renderTargetPicker();
+  });
+
+  function renderIncoming(){
+    var d=T(),list=state.incoming||[];
+    $('incomingSec').style.display=list.length?'block':'none';
+    $('incomingCount').textContent=d.inboxCount(list.length);
+    if(!list.length){$('incomingList').innerHTML='';return;}
+    $('incomingList').innerHTML=list.map(function(t){
+      var dl=location.origin+'/dl/'+encodeURIComponent(t.id);
+      var prev=previewKind(t.file_name)
+        ?'<button class="btn ghost sm" data-inc-prev="'+esc(t.file_name)+'" data-url="'+esc(dl)+'">'+esc(d.preview)+'</button>':'';
+      var sender=t.sender_device||t.source||'';
+      return '<div class="inbox-item"><div><div class="fname">'+esc(t.file_name)+'</div>'
+        +'<div class="meta">'+esc(d.incomingFrom)+': '+esc(sender)+' · '+fmtSize(t.size)+' · '+fmtTime(t.created_at)+'</div></div>'
+        +'<div class="acts" style="margin-top:0">'
+        +prev
+        +'<a class="btn primary sm" href="'+esc(dl)+'">'+esc(d.download)+'</a>'
+        +'<button class="btn blue sm" data-inc-done="'+esc(t.id)+'">'+esc(d.confirmRecv)+'</button>'
+        +'</div></div>';
+    }).join('');
+  }
+  $('incomingList').addEventListener('click',function(e){
+    var p=e.target.closest('button[data-inc-prev]');
+    if(p){showPreview(p.getAttribute('data-inc-prev'),p.getAttribute('data-url'));return;}
+    var b=e.target.closest('button[data-inc-done]');
+    if(b){
+      b.disabled=true;
+      api('/api/mark/'+encodeURIComponent(b.getAttribute('data-inc-done')),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'delivered'})})
+        .then(function(){toast(T().toastDone);return poll();})
+        .catch(function(err){toast(T().toastFail+err.message);})
+        .then(function(){b.disabled=false;});
+    }
+  });
 
   function renderFiles(){
     var d=T();
@@ -1749,11 +2065,18 @@ PAGE_HTML = r"""<!doctype html>
     toast(T().toastPasted(files.length));
   });
 
-  function uploadOne(file,idx,total){
+  function selectedTargetList(){
+    var map=state.pickedTargets||{};
+    return Object.keys(map).filter(function(k){return map[k];});
+  }
+
+  function uploadOne(file,idx,total,targets){
     return new Promise(function(resolve){
       var xhr=new XMLHttpRequest();
       var start=Date.now();
-      xhr.open('POST','/api/upload?name='+encodeURIComponent(file.name||'pasted.bin'),true);
+      var q='?name='+encodeURIComponent(file.name||'pasted.bin');
+      if(targets&&targets.length)q+='&targets='+encodeURIComponent(targets.join(','));
+      xhr.open('POST','/api/upload'+q,true);
       xhr.setRequestHeader('Content-Type','application/octet-stream');
       xhr.upload.onprogress=function(ev){
         if(ev.lengthComputable){
@@ -1772,12 +2095,14 @@ PAGE_HTML = r"""<!doctype html>
 
   $('upBtn').addEventListener('click',function(){
     if(!selectedFiles.length){toast(T().toastSelectFirst);return;}
+    var targets=selectedTargetList();
+    if(availableTargets().length&&!targets.length){toast(T().pickNeedTarget);return;}
     var btn=this;btn.disabled=true;state.uploading=true;
     $('upProgWrap').style.display='block';
     var files=selectedFiles.slice(),ok=0,fail=0;
     files.reduce(function(p,f,i){
       return p.then(function(){
-        return uploadOne(f,i,files.length).then(function(r){if(r)ok++;else fail++;});
+        return uploadOne(f,i,files.length,targets).then(function(r){if(r)ok++;else fail++;});
       });
     },Promise.resolve()).then(function(){
       toast(T().toastUploadDone(ok,fail));
@@ -1877,10 +2202,10 @@ PAGE_HTML = r"""<!doctype html>
   });
 
   function poll(){
-    return Promise.all([api('/api/status'),api('/api/files'),api('/api/notes'),api('/api/inbox')])
+    return Promise.all([api('/api/status'),api('/api/incoming'),api('/api/files'),api('/api/notes'),api('/api/inbox')])
       .then(function(r){
-        state.status=r[0];state.files=r[1]||[];state.notes=r[2]||[];state.inbox=r[3]||[];
-        renderStatus();renderFiles();renderNotes();renderInbox();
+        state.status=r[0];state.incoming=r[1]||[];state.files=r[2]||[];state.notes=r[3]||[];state.inbox=r[4]||[];
+        renderStatus();renderIncoming();renderFiles();renderNotes();renderInbox();
       }).catch(function(err){console.warn(err);});
   }
   applyLang();

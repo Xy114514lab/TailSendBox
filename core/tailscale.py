@@ -99,6 +99,53 @@ def get_self_ip4() -> str:
     return status["self"].get("ip4", "")
 
 
+def identify_client_device(client_ip: str, status: dict, cfg: dict | None = None) -> dict | None:
+    """Map a socket peer IP (never headers) to its Tailscale Self or Peer device."""
+    ip = str(client_ip or "").strip()
+    if ip.startswith("::ffff:"):
+        ip = ip[7:]
+    if not status.get("ok"):
+        if ip in ("127.0.0.1", "::1"):
+            return {"name": "Host-PC", "hostname": "Host-PC", "ip4": "127.0.0.1", "os": "", "online": True, "is_self": True}
+        return None
+    self_info = status.get("self") or {}
+    self_ip = str(self_info.get("ip4") or "")
+    self_host = str(self_info.get("hostname") or "Host-PC")
+    if ip in ("127.0.0.1", "::1") or (self_ip and ip == self_ip):
+        return {
+            "name": self_host,
+            "hostname": self_host,
+            "ip4": self_ip or "127.0.0.1",
+            "os": str(self_info.get("os") or ""),
+            "online": True,
+            "is_self": True,
+        }
+    # Match configured device alias first if available
+    devices = resolve_target_devices(cfg or {}, status)
+    for dev in devices:
+        if dev.get("ip4") and str(dev["ip4"]) == ip:
+            return {
+                "name": str(dev.get("name") or dev.get("hostname") or ip),
+                "hostname": str(dev.get("hostname") or dev.get("name") or ip),
+                "ip4": ip,
+                "os": str(dev.get("os") or ""),
+                "online": bool(dev.get("online", True)),
+                "is_self": False,
+            }
+    for peer in status.get("peers") or []:
+        if peer.get("ip4") and str(peer["ip4"]) == ip:
+            host = str(peer.get("hostname") or ip)
+            return {
+                "name": host,
+                "hostname": host,
+                "ip4": ip,
+                "os": str(peer.get("os") or ""),
+                "online": bool(peer.get("online", True)),
+                "is_self": False,
+            }
+    return None
+
+
 def resolve_target_devices(cfg: dict, status: dict) -> list[dict]:
     peers = status.get("peers") or []
     by_name: dict[str, dict] = {}

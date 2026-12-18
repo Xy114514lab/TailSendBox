@@ -9,6 +9,10 @@
 ## 核心特性
 
 - **零依赖开箱即用**：仅依赖 Python 3.10+ 标准库与系统 `tailscale` CLI，无需 Node.js、Docker 或第三方 pip 包。
+- **任意两设备互传 + 1 对多扇出（PC↔PC / PC↔手机 / 手机↔手机）**：
+  - 任意设备打开 Web UI 即可勾选其余全部或部分设备一次上传，Hub 单份流式落盘 + 引用计数安全回收（删除单个目标不误删其他目标共享文件），后台并发扇出推送，同时每个接收设备拥有专属「发给我的文件」（`/api/incoming`）按 Tailscale 节点身份隔离展示；
+  - **PC↔PC 直连发现与防环中继**：多台电脑均运行 TailSendBox 时自动通过 `/api/node` 发现对端并直推 `/api/peer/recv`，内置 `origin`/`hop` 防环与 `msg_id` 幂等去重；
+  - CLI 支持多目标与排除：`tailsend send file.pdf --to phoneA,phoneB --now` 或 `--to all --exclude phoneB`。
 - **三通道智能投递**：
   - **LocalSend Protocol v2.1 直传**：自动探测目标设备 `:53317`（HTTPS/HTTP），支持文件与纯文本直推。
   - **Taildrop 双向收发**：支持 `tailscale file cp` 投递与 `tailscale file get` 一键拉取收件箱。
@@ -138,7 +142,10 @@ Windows 下可直接用 `tailsend.cmd` 替代 `python tailsend.py`。
 | `POST` | `/api/push/<id>` | 立即推送 `{ "channel": "auto|localsend|taildrop" }` |
 | `POST` | `/api/mark/<id>` | 状态操作 `{ "action": "delivered|retry|delete" }` |
 | `POST` | `/api/clear-done` | 清理已完成任务 `{ "delete_files": false }` |
-| `POST` | `/api/upload?name=<filename>` | 流式上传（推荐 `application/octet-stream`，也兼容 `multipart/form-data`） |
+| `GET` | `/api/incoming` | 列出专门发给当前访问设备的中继/队列文件 |
+| `GET` | `/api/node` | 返回本节点最小身份信息（PC↔PC 直连发现） |
+| `POST` | `/api/peer/recv?name=` | PC↔PC 直连流式接收（带防环与 `msg_id` 去重） |
+| `POST` | `/api/upload?name=&targets=` | 流式上传到本机或 1 对多中继扇出到指定设备 |
 | `GET/POST` | `/api/notes` | 列出或新增共享剪贴板文本（可选 `push_device`） |
 | `DELETE` | `/api/notes/<id>` | 删除指定剪贴板记录 |
 | `GET` | `/api/inbox` | 列出电脑收件箱（`upload_dir`）已接收文件 |
