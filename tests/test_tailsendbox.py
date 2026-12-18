@@ -252,7 +252,7 @@ class TestHTTPService(unittest.TestCase):
         self.db.add_task(sample, "phone", mode="web")
         status, hdrs, raw = self._req("GET", "/api/files")
         self.assertEqual(status, 200)
-        self.assertEqual(hdrs.get("Server"), "TailSendBox/2.0")
+        self.assertEqual(hdrs.get("Server"), "TailSendBox/2.1")
         items = json.loads(raw)
         self.assertEqual(len(items), 1)
         self.assertNotIn("file_path", items[0])
@@ -286,6 +286,72 @@ class TestHTTPService(unittest.TestCase):
         logged = buf.getvalue()
         self.assertNotIn("super-secret-value", logged)
         self.assertIn("token=***", logged)
+
+    def test_qr_inline_preview_inbox_mgmt_and_remote_search(self):
+        # QR SVG endpoint
+        status, hdrs, svg = self._req("GET", "/api/qr?text=http://100.64.0.1:53318")
+        self.assertEqual(status, 200)
+        self.assertIn("image/svg+xml", hdrs.get("Content-Type", ""))
+        self.assertIn(b"<svg", svg)
+
+        # Safe inline preview: txt allowed inline, html forced attachment
+        txt_file = self.upload / "readme.txt"
+        html_file = self.upload / "evil.html"
+        txt_file.write_text("hello preview", encoding="utf-8")
+        html_file.write_text("<script>alert(1)</script>", encoding="utf-8")
+
+        status, hdrs, _ = self._req("GET", "/inbox/readme.txt?inline=1")
+        self.assertEqual(status, 200)
+        self.assertTrue(hdrs.get("Content-Disposition", "").startswith("inline;"))
+        self.assertIn("sandbox", hdrs.get("Content-Security-Policy", ""))
+
+        status, hdrs, _ = self._req("GET", "/inbox/evil.html?inline=1")
+        self.assertEqual(status, 200)
+        self.assertTrue(hdrs.get("Content-Disposition", "").startswith("attachment;"))
+
+        # Inbox zip & delete
+        status, _, zip_bytes = self._req("GET", "/api/inbox/zip")
+        self.assertEqual(status, 200)
+        self.assertTrue(zip_bytes.startswith(b"PK"))
+
+        status, _, _ = self._req("POST", "/api/inbox/delete/evil.html")
+        self.assertEqual(status, 200)
+        self.assertFalse(html_file.exists())
+
+        # Remote file search + traversal guard + download + enqueue
+        docs = self.root / "docs"
+        (docs / "sub").mkdir(parents=True)
+        (docs / "sub" / "report_2026.pdf").write_bytes(b"%PDF-1.4 sample")
+        self.cfg["search_roots"] = [{"name": "Docs", "path": str(docs)}]
+
+        status, _, raw = self._req("GET", "/api/search?q=report+2026&ext=pdf")
+        self.assertEqual(status, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["total_matched"], 1)
+        item = res["items"][0]
+        self.assertEqual(item["name"], "report_2026.pdf")
+        self.assertTrue(item["previewable"])
+
+        # Download matched file
+        status, _, pdf_bytes = self._req(
+            "GET", f"/api/search/dl?root={item['root_id']}&path={urllib.parse.quote(item['rel_path'])}"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(pdf_bytes, b"%PDF-1.4 sample")
+
+        # Traversal blocked
+        status, _, _ = self._req("GET", f"/api/search/dl?root={item['root_id']}&path=../../etc/passwd")
+        self.assertEqual(status, 404)
+
+        # Enqueue matched file
+        status, _, raw = self._req(
+            "POST",
+            "/api/search/enqueue",
+            body=json.dumps({"root_id": item["root_id"], "rel_path": item["rel_path"]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(raw)["ok"])
 
 
 class TestZipBundler(unittest.TestCase):

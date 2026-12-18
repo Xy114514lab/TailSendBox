@@ -13,7 +13,10 @@
   - **LocalSend Protocol v2.1 直传**：自动探测目标设备 `:53317`（HTTPS/HTTP），支持文件与纯文本直推。
   - **Taildrop 双向收发**：支持 `tailscale file cp` 投递与 `tailscale file get` 一键拉取收件箱。
   - **RFC 7233 HTTP Range 断点续传**：弱网和大文件可直接通过手机浏览器或下载器稳定续传。
-- **低内存流式上传 + 拖拽进度条**：Web UI 采用流式分块写入磁盘（256 KB chunk + `.part` 原子落盘），上传大文件不爆内存，实时显示进度与速率。
+- **远程设备文件检索**：在 `config.json` 配置 `search_roots` 授权目录后，手机端可直接按多关键词/后缀/排序检索电脑文件，并一键 Range 下载、在线预览或加入推送队列（默认仅暴露 `outbox`/`upload`，自动拦截符号链接与路径穿越）。
+- **中 / 英双语实时切换**：支持跟随系统 / 中文 / English 实时切换，不刷新页面、不丢待上传队列。
+- **二维码扫码与安全在线预览**：内置零依赖 SVG 二维码（`/api/qr`）方便手机扫码直连或单文件扫码下载；支持图片、PDF、音视频、纯文本安全内联预览（HTML/SVG 强制附件下载防止 XSS）。
+- **低内存流式上传 + 拖拽/粘贴截图**：Web UI 支持拖放与全局 `Ctrl+V` 粘贴截图入待传区，256 KB 分块流式写 `.part` 原子落盘，实时显示进度与速率；收件箱支持单删与一键打包 ZIP 下载。
 - **共享剪贴板 / 文本快传**：在 Web UI 或 CLI 一键保存/复制链接与文本片段，支持直接推送到手机 LocalSend。
 - **目录自动打包（`--zip`）**：命令行发送整个目录或多个文件时可一键打包为单个 `.zip` 投递。
 - **目录监听与离线自动续推**：基于 SQLite WAL 持久化队列，设备重新上线后自动重置退避并续推，异常退出重启后自动恢复中断任务。
@@ -64,6 +67,7 @@ cp config.example.json config.json
 | `auth_token` | `""` | 可选访问口令（多人共享 Tailnet 时建议设置） |
 | `max_upload_mb` | `2048` | 单文件上传大小上限（MB） |
 | `outbox_dir` / `upload_dir` | 项目内 `outbox/`、`upload/` | 发件箱与收件箱目录（留空则使用默认路径） |
+| `search_roots` | `[]` | 远程文件检索授权目录（留空则仅索引 `outbox` 与 `upload`） |
 | `devices` | `[]` | 指定目标设备列表；留空则自动发现 Tailnet 在线设备 |
 
 可通过环境变量 `TAILSENDBOX_HOME` 指定配置与数据根目录。
@@ -129,7 +133,14 @@ Windows 下可直接用 `tailsend.cmd` 替代 `python tailsend.py`。
 | `GET/POST` | `/api/notes` | 列出或新增共享剪贴板文本（可选 `push_device`） |
 | `DELETE` | `/api/notes/<id>` | 删除指定剪贴板记录 |
 | `GET` | `/api/inbox` | 列出电脑收件箱（`upload_dir`）已接收文件 |
-| `GET/HEAD` | `/inbox/<filename>` | 断点续传下载收件箱文件 |
+| `GET/HEAD` | `/inbox/<filename>` | 断点续传下载或 `?inline=1` 安全预览收件箱文件 |
+| `POST/DELETE` | `/api/inbox/delete/<name>` | 删除收件箱文件 |
+| `GET` | `/api/inbox/zip` | 一键打包下载收件箱全部文件 |
+| `GET` | `/api/search?q=&root=&ext=&sort=` | 远程检索授权目录文件 |
+| `POST` | `/api/search/reindex` | 手动刷新远程检索索引 |
+| `GET/HEAD` | `/api/search/dl?root=&path=` | 下载或 `?inline=1` 预览检索命中的文件 |
+| `POST` | `/api/search/enqueue` | 将检索命中的文件加入队列并可选推送 |
+| `GET` | `/api/qr?text=` | 生成零依赖 SVG 二维码 |
 | `POST` | `/api/taildrop/receive` | 触发 `tailscale file get` 拉取 Taildrop 收件箱 |
 
 ## 运行测试

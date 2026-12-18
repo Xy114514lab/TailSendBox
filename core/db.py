@@ -59,6 +59,9 @@ class QueueDB:
                 "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, next_retry_at)"
             )
             self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tasks_sig ON tasks(file_path, size, mtime)"
+            )
+            self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS text_notes (
                     id TEXT PRIMARY KEY,
@@ -143,6 +146,14 @@ class QueueDB:
                     "ORDER BY created_at DESC"
                 ).fetchall()
             return [dict(row) for row in rows]
+
+    def has_task_signature(self, file_path: str, size: int, mtime: float) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM tasks WHERE file_path=? AND size=? AND ABS(mtime - ?) < 0.001 LIMIT 1",
+                (str(file_path), int(size), float(mtime)),
+            ).fetchone()
+            return row is not None
 
     def get_task(self, task_id: str) -> dict | None:
         with self._lock:

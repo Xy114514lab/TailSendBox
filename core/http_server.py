@@ -5,22 +5,29 @@ import email.utils
 import hmac
 import ipaddress
 import json
+import mimetypes
 import os
 import re
+import tempfile
 import threading
 import time
 import urllib.parse
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 try:
     from core.config import BASE_DIR, DATA_DIR
     from core.localsend import send_text
+    from core.qr import render_svg as render_qr_svg
+    from core.search import RemoteFileIndex, resolve_search_file
     from core.taildrop import receive_via_taildrop
     from core.tailscale import get_status, resolve_target_devices
 except ImportError:
     from config import BASE_DIR, DATA_DIR
     from localsend import send_text
+    from qr import render_svg as render_qr_svg
+    from search import RemoteFileIndex, resolve_search_file
     from taildrop import receive_via_taildrop
     from tailscale import get_status, resolve_target_devices
 
@@ -28,7 +35,32 @@ except ImportError:
 STREAM_CHUNK = 256 * 1024
 DEFAULT_MAX_UPLOAD_MB = 2048
 MAX_JSON_BODY = 2 * 1024 * 1024  # 2 MiB guard for JSON APIs
+MAX_INBOX_ZIP_BYTES = 512 * 1024 * 1024  # 512 MiB guard for on-the-fly inbox zip
 IGNORE_SUFFIXES = {".tmp", ".part", ".crdownload"}
+
+# Strictly whitelisted inline-preview extensions (never allow HTML/SVG/JS inline to prevent XSS)
+SAFE_INLINE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".ico": "image/x-icon",
+    ".pdf": "application/pdf",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".m4a": "audio/mp4",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/plain; charset=utf-8",
+    ".json": "text/plain; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
+    ".csv": "text/plain; charset=utf-8",
+}
 
 ALLOWED_NETWORKS = (
     ipaddress.ip_network("100.64.0.0/10"),
@@ -69,13 +101,14 @@ def safe_filename(name: str) -> str:
     return text
 
 
-def content_disposition(filename: str) -> str:
+def content_disposition(filename: str, inline: bool = False) -> str:
     """RFC 5987 header: ASCII fallback plus UTF-8 filename*."""
     clean = "".join(ch for ch in str(filename) if ch not in "\r\n\t")
     ascii_name = clean.encode("ascii", "ignore").decode("ascii") or "download"
     quoted = ascii_name.replace("\\", "\\\\").replace('"', '\\"')
     utf8_name = urllib.parse.quote(clean, safe="")
-    return f'attachment; filename="{quoted}"; filename*=UTF-8\'\'{utf8_name}'
+    kind = "inline" if inline else "attachment"
+    return f'{kind}; filename="{quoted}"; filename*=UTF-8\'\'{utf8_name}'
 
 
 def unique_path(directory: Path, name: str) -> Path:
@@ -122,6 +155,7 @@ class HTTPContext:
         self.daemon = daemon
         self.ts_ip = ts_ip
         self.port = port
+        self.search_index = RemoteFileIndex()
 
 
 class TailSendHTTPServer(ThreadingHTTPServer):
@@ -134,7 +168,7 @@ class TailSendHTTPServer(ThreadingHTTPServer):
 
 
 class TailSendRequestHandler(BaseHTTPRequestHandler):
-    server_version = "TailSendBox/2.0"
+    server_version = "TailSendBox/2.1"
     protocol_version = "HTTP/1.1"
 
     # ---------- plumbing ----------
@@ -143,12 +177,12 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
     def app(self) -> HTTPContext:
         return self.server.ctx
 
+    def version_string(self) -> str:
+        return self.server_version
+
     def _max_upload_bytes(self) -> int:
         mb = int(self.app.cfg.get("max_upload_mb") or DEFAULT_MAX_UPLOAD_MB)
         return max(1, mb) * 1024 * 1024
-
-    def version_string(self) -> str:
-        return self.server_version
 
     def log_message(self, fmt: str, *args) -> None:
         client = self.client_address[0] if self.client_address else "?"
@@ -263,6 +297,9 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
             return None
         return data if isinstance(data, dict) else None
 
+    def _query_params(self) -> dict[str, list[str]]:
+        return urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+
     # ---------- routing ----------
 
     def do_GET(self) -> None:
@@ -291,6 +328,14 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.app.db.list_notes(limit=50))
         elif path == "/api/inbox":
             self._api_inbox()
+        elif path == "/api/inbox/zip":
+            self._api_inbox_zip()
+        elif path == "/api/qr":
+            self._api_qr()
+        elif path == "/api/search":
+            self._api_search()
+        elif path == "/api/search/dl":
+            self._download_search_file(include_body=True)
         elif path.startswith("/dl/"):
             self._download_task(path[len("/dl/"):], include_body=True)
         elif path.startswith("/inbox/"):
@@ -306,6 +351,8 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
             self._download_task(path[len("/dl/"):], include_body=False)
         elif path.startswith("/inbox/"):
             self._download_inbox(path[len("/inbox/"):], include_body=False)
+        elif path == "/api/search/dl":
+            self._download_search_file(include_body=False)
         else:
             self._send_json(404, {"error": "not found"}, include_body=False)
 
@@ -323,10 +370,16 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
             self._api_add_note()
         elif path.startswith("/api/notes/delete/"):
             self._api_delete_note(path[len("/api/notes/delete/"):])
+        elif path.startswith("/api/inbox/delete/"):
+            self._api_delete_inbox(path[len("/api/inbox/delete/"):])
         elif path == "/api/taildrop/receive":
             self._api_taildrop_receive()
         elif path == "/api/clear-done":
             self._api_clear_done()
+        elif path == "/api/search/reindex":
+            self._api_search_reindex()
+        elif path == "/api/search/enqueue":
+            self._api_search_enqueue()
         else:
             self._send_json(404, {"error": "not found"})
 
@@ -336,10 +389,12 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
         if path.startswith("/api/notes/"):
             self._api_delete_note(path[len("/api/notes/"):])
+        elif path.startswith("/api/inbox/"):
+            self._api_delete_inbox(path[len("/api/inbox/"):])
         else:
             self._send_json(404, {"error": "not found"})
 
-    # ---------- status & inbox ----------
+    # ---------- status, qr & inbox ----------
 
     def _api_status(self) -> None:
         ctx = self.app
@@ -359,6 +414,72 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
                 "auth_required": bool(str(ctx.cfg.get("auth_token") or "").strip()),
             },
         )
+
+    def _api_qr(self) -> None:
+        text = (self._query_params().get("text") or [""])[0].strip()
+        if not text:
+            self._send_json(400, {"error": "missing text parameter"})
+            return
+        try:
+            svg = render_qr_svg(text)
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        self._send_bytes(
+            200,
+            svg.encode("utf-8"),
+            "image/svg+xml; charset=utf-8",
+            {"Cache-Control": "private, max-age=300"},
+        )
+
+    def _api_search(self) -> None:
+        qs = self._query_params()
+        q = (qs.get("q") or [""])[0]
+        root_id = (qs.get("root") or [""])[0]
+        ext = (qs.get("ext") or [""])[0]
+        sort = (qs.get("sort") or ["mtime"])[0]
+        try:
+            limit = int((qs.get("limit") or ["50"])[0])
+        except ValueError:
+            limit = 50
+        res = self.app.search_index.search(
+            self.app.cfg, query=q, root_id=root_id, ext=ext, sort=sort, limit=limit
+        )
+        for item in res["items"]:
+            item["previewable"] = f".{item['ext']}" in SAFE_INLINE_TYPES if item["ext"] else False
+        self._send_json(200, res)
+
+    def _api_search_reindex(self) -> None:
+        meta = self.app.search_index.ensure_index(self.app.cfg, force=True)
+        self._send_json(200, {"ok": True, **meta})
+
+    def _download_search_file(self, include_body: bool) -> None:
+        qs = self._query_params()
+        root_id = (qs.get("root") or [""])[0]
+        rel_path = (qs.get("path") or [""])[0]
+        target = resolve_search_file(self.app.cfg, root_id, rel_path)
+        if target is None:
+            self._send_json(404, {"error": "file not found"}, include_body)
+            return
+        self._serve_file_range(target, target.name, include_body, inline=self._want_inline())
+
+    def _api_search_enqueue(self) -> None:
+        data = self._read_json()
+        if data is None:
+            self._send_json(400, {"error": "invalid JSON body"})
+            return
+        root_id = str(data.get("root_id") or "")
+        rel_path = str(data.get("rel_path") or "")
+        target = resolve_search_file(self.app.cfg, root_id, rel_path)
+        if target is None:
+            self._send_json(404, {"error": "file not found"})
+            return
+        mode = str(self.app.cfg.get("default_mode") or self.app.cfg.get("mode") or "auto").lower()
+        task = self.app.db.add_task(target, "all", mode=mode, source="search")
+        push_res = None
+        if data.get("push") and self.app.daemon is not None:
+            push_res = self.app.daemon.trigger_push(task["id"], channel="auto")
+        self._send_json(200, {"ok": True, "task_id": task["id"], "push": push_res})
 
     def _upload_dir(self) -> Path:
         return Path(self.app.cfg.get("upload_dir") or (BASE_DIR / "upload")).resolve()
@@ -383,11 +504,62 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
                         "name": entry.name,
                         "size": st.st_size,
                         "mtime": st.st_mtime,
+                        "previewable": entry.suffix.lower() in SAFE_INLINE_TYPES,
                     }
                 )
         self._send_json(200, items[:100])
 
-    # ---------- RFC 7233 range download ----------
+    def _api_delete_inbox(self, raw_name: str) -> None:
+        name = safe_filename(raw_name)
+        upload_dir = self._upload_dir()
+        target = (upload_dir / name).resolve()
+        if target.parent != upload_dir or not target.is_file():
+            self._send_json(404, {"error": "file not found"})
+            return
+        try:
+            target.unlink()
+        except OSError as exc:
+            self._send_json(500, {"error": str(exc)})
+            return
+        self._send_json(200, {"ok": True, "deleted": name})
+
+    def _api_inbox_zip(self) -> None:
+        upload_dir = self._upload_dir()
+        files = []
+        total_size = 0
+        if upload_dir.is_dir():
+            for entry in sorted(upload_dir.iterdir()):
+                if not entry.is_file() or entry.suffix.lower() in IGNORE_SUFFIXES:
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                total_size += st.st_size
+                if total_size > MAX_INBOX_ZIP_BYTES:
+                    self._send_json(413, {"error": "inbox too large for zip bundle (max 512 MB)"})
+                    return
+                files.append(entry)
+        if not files:
+            self._send_json(404, {"error": "inbox is empty"})
+            return
+
+        fd, tmp_name = tempfile.mkstemp(prefix="tsb_inbox_", suffix=".zip")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                for f in files:
+                    zf.write(f, arcname=f.name)
+            self._serve_file_range(tmp_path, "tailsendbox-inbox.zip", include_body=True, inline=False)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    # ---------- RFC 7233 range download & safe inline preview ----------
+
+    def _want_inline(self) -> bool:
+        val = (self._query_params().get("inline") or [""])[0].strip().lower()
+        return val in ("1", "true", "yes")
 
     def _download_task(self, task_id: str, include_body: bool) -> None:
         task = self.app.db.get_task(task_id)
@@ -396,7 +568,7 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
             return
         path = Path(task.get("file_path") or "")
         filename = task.get("file_name") or path.name or "download"
-        served = self._serve_file_range(path, filename, include_body)
+        served = self._serve_file_range(path, filename, include_body, inline=self._want_inline())
         if served and include_body:
             self.app.db.inc_download_count(task_id)
 
@@ -407,9 +579,11 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         if target.parent != upload_dir or not target.is_file():
             self._send_json(404, {"error": "file not found"}, include_body)
             return
-        self._serve_file_range(target, target.name, include_body)
+        self._serve_file_range(target, target.name, include_body, inline=self._want_inline())
 
-    def _serve_file_range(self, path: Path, filename: str, include_body: bool) -> bool:
+    def _serve_file_range(
+        self, path: Path, filename: str, include_body: bool, inline: bool = False
+    ) -> bool:
         try:
             st = path.stat()
             file_size = st.st_size
@@ -418,20 +592,30 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
             self._send_json(410, {"error": "file no longer available"}, include_body)
             return False
 
+        ext = Path(filename).suffix.lower()
+        safe_inline_mime = SAFE_INLINE_TYPES.get(ext) if inline else None
+        use_inline = bool(safe_inline_mime)
+        content_type = safe_inline_mime or (mimetypes.guess_type(filename)[0] or "application/octet-stream")
+
         etag = f'"{file_size:x}-{int(mtime):x}"'
         last_modified = email.utils.formatdate(mtime, usegmt=True)
         base_headers = {
             **SECURITY_HEADERS,
+            "Content-Type": content_type,
             "Accept-Ranges": "bytes",
             "ETag": etag,
             "Last-Modified": last_modified,
-            "Content-Disposition": content_disposition(filename),
+            "Content-Disposition": content_disposition(filename, inline=use_inline),
             "Cache-Control": "private, max-age=0",
         }
+        if use_inline:
+            base_headers["Content-Security-Policy"] = (
+                "default-src 'none'; img-src 'self'; media-src 'self'; sandbox"
+            )
 
         if self.headers.get("If-None-Match", "").strip() == etag:
             self._send_bytes(
-                304, b"", "application/octet-stream", base_headers, include_body=False
+                304, b"", content_type, base_headers, include_body=False
             )
             return False
 
@@ -664,7 +848,6 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         upload_dir.mkdir(parents=True, exist_ok=True)
 
         if content_type.lower().startswith("multipart/form-data"):
-            # Guard multipart in-memory parsing to 64 MiB; larger files should use raw streaming upload.
             if length > 64 * 1024 * 1024:
                 self.close_connection = True
                 self._send_json(
@@ -687,9 +870,7 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
                 return
             written = len(payload)
         else:
-            qs_name = urllib.parse.parse_qs(
-                urllib.parse.urlsplit(self.path).query
-            ).get("name", [""])[0]
+            qs_name = self._query_params().get("name", [""])[0]
             raw_name = qs_name or self.headers.get("X-File-Name", "")
             name = safe_filename(raw_name or "upload.bin")
             target = unique_path(upload_dir, name)
@@ -707,7 +888,8 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
                         remaining -= len(chunk)
                 if written != length:
                     tmp_path.unlink(missing_ok=True)
-                    self._send_json(400, {"error": "incomplete upload stream"})
+                    self.close_connection = True
+                    self._send_json(400, {"error": "incomplete upload stream"}, extra={"Connection": "close"})
                     return
                 tmp_path.replace(target)
             except OSError as exc:
@@ -805,7 +987,7 @@ PAGE_HTML = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#4f46e5">
-<title>TailSendBox · Tailscale 文件与剪贴板中转站</title>
+<title>TailSendBox</title>
 <style>
   :root{
     --bg:#f4f6fb; --bg-grad:linear-gradient(160deg,#eef2ff 0%,#f4f6fb 38%,#f8fafc 100%);
@@ -835,10 +1017,12 @@ PAGE_HTML = r"""<!doctype html>
   }
   header:after{content:"";position:absolute;width:180px;height:180px;right:-60px;top:-80px;
     border-radius:50%;background:rgba(255,255,255,.13);pointer-events:none}
-  .head-top{display:flex;justify-content:space-between;align-items:center;gap:10px}
+  .head-top{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+  .head-tools{display:flex;gap:6px;align-items:center}
   h1{margin:0;font-size:21px;letter-spacing:.3px}
   .icon-btn{background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.3);
     color:#fff;border-radius:10px;padding:6px 10px;font-size:12.5px;cursor:pointer;font-weight:600}
+  .icon-btn:hover{background:rgba(255,255,255,.28)}
   .sub{opacity:.92;font-size:12.5px;margin-top:5px;word-break:break-all}
   .urlbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}
   .urlchip{display:inline-block;background:rgba(255,255,255,.18);
@@ -908,11 +1092,22 @@ PAGE_HTML = r"""<!doctype html>
   .acts{display:flex;flex-wrap:wrap;gap:7px;margin-top:10px}
   .inbox-item{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
   .empty{text-align:center;color:var(--muted);padding:22px 10px;font-size:13px}
-  .hint{font-size:12px;color:var(--muted)}
   .auth-box{display:none;margin-top:16px}
+  .modal-bg{position:fixed;inset:0;background:rgba(15,23,42,.68);display:none;
+    align-items:center;justify-content:center;padding:16px;z-index:120}
+  .modal-bg.open{display:flex}
+  .modal{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:18px;
+    max-width:min(92vw,760px);max-height:90vh;width:100%;padding:16px;display:flex;flex-direction:column;gap:10px}
+  .modal-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+  .modal-head b{font-size:14.5px;word-break:break-all}
+  .modal-body{overflow:auto;text-align:center}
+  .modal-body img{max-width:100%;max-height:68vh;border-radius:10px}
+  .modal-body iframe{width:100%;height:68vh;border:1px solid var(--line);border-radius:10px;background:#fff}
+  .modal-body video,.modal-body audio{max-width:100%;max-height:68vh}
+  .qr-img{width:240px;height:240px;border-radius:12px;border:1px solid var(--line);background:#fff;padding:6px}
   .toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%) translateY(30px);
     background:#182033;color:#fff;padding:10px 16px;border-radius:999px;font-size:13px;
-    opacity:0;pointer-events:none;transition:.25s;z-index:99;max-width:90vw;text-align:center}
+    opacity:0;pointer-events:none;transition:.25s;z-index:140;max-width:90vw;text-align:center}
   .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
   @media(max-width:720px){.grid2{grid-template-columns:1fr}}
   @media(max-width:560px){
@@ -928,60 +1123,93 @@ PAGE_HTML = r"""<!doctype html>
   <header>
     <div class="head-top">
       <h1>TailSendBox</h1>
-      <button class="icon-btn" id="themeBtn" title="切换深色/浅色">🌓 主题</button>
+      <div class="head-tools">
+        <button class="icon-btn" id="langBtn" aria-label="Language">🌐 Auto</button>
+        <button class="icon-btn" id="themeBtn" aria-label="Theme">🌓</button>
+      </div>
     </div>
-    <div class="sub" id="selfInfo">正在读取 Tailscale 状态…</div>
+    <div class="sub" id="selfInfo">—</div>
     <div class="urlbar">
-      <div class="urlchip" id="serverUrl" title="点击复制服务地址">服务地址：—</div>
+      <div class="urlchip" id="serverUrl">—</div>
+      <button class="icon-btn" id="serverQrBtn">📱 QR</button>
     </div>
-    <div class="refresh"><span class="dot" id="pulse"></span><span>每 5 秒自动刷新 · <span id="updated">—</span></span></div>
+    <div class="refresh"><span class="dot" id="pulse"></span><span id="refreshLbl">—</span> · <span id="updated">—</span></div>
   </header>
 
   <section class="auth-box" id="authBox">
     <div class="card">
-      <h2 class="title">需要访问口令</h2>
+      <h2 class="title" data-i18n="authTitle">需要访问口令</h2>
       <div class="row">
-        <input type="password" id="tokenInput" placeholder="输入 config.json 中配置的 auth_token">
-        <button class="btn primary" id="tokenSave">解锁</button>
+        <input type="password" id="tokenInput" data-i18n-ph="authPh" placeholder="输入 auth_token">
+        <button class="btn primary" id="tokenSave" data-i18n="unlock">解锁</button>
       </div>
     </div>
   </section>
 
   <section>
     <div class="card">
-      <h2 class="title">Tailscale 设备 <small id="devCount"></small></h2>
-      <div class="devices" id="devices"><div class="empty">加载中…</div></div>
+      <h2 class="title"><span data-i18n="devicesTitle">Tailscale 设备</span> <small id="devCount"></small></h2>
+      <div class="devices" id="devices"><div class="empty">—</div></div>
     </div>
   </section>
 
   <section>
     <div class="card">
-      <h2 class="title">队列概况</h2>
+      <h2 class="title" data-i18n="statsTitle">队列概况</h2>
       <div class="stats" id="stats"></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="card">
+      <h2 class="title">
+        <span><span data-i18n="remoteSearchTitle">远程设备文件检索</span> <small id="rsMeta"></small></span>
+        <button class="btn ghost sm" id="rsReindexBtn" data-i18n="reindex">刷新索引</button>
+      </h2>
+      <div class="row" style="margin-top:0;margin-bottom:8px">
+        <input type="text" id="rsQuery" style="flex:2;min-width:160px" data-i18n-ph="rsQueryPh" placeholder="搜索文件（支持 size>10mb / days:7 / path:目录）…">
+        <select id="rsRoot" class="btn ghost sm" style="min-height:38px"></select>
+        <input type="text" id="rsExt" style="max-width:96px" data-i18n-ph="rsExtPh" placeholder="后缀如 pdf">
+        <select id="rsSort" class="btn ghost sm" style="min-height:38px">
+          <option value="mtime" data-i18n="sortMtime">最新</option>
+          <option value="size" data-i18n="sortSize">最大</option>
+          <option value="name" data-i18n="sortName">名称</option>
+        </select>
+        <button class="btn primary" id="rsBtn" data-i18n="searchBtn">检索</button>
+      </div>
+      <div class="tabs" id="rsChips" style="margin-bottom:10px">
+        <button class="tab" data-rs-chip="days:7" data-i18n="chip7d">最近 7 天</button>
+        <button class="tab" data-rs-chip="ext:png,jpg,jpeg,webp,gif" data-i18n="chipImg">图片</button>
+        <button class="tab" data-rs-chip="ext:mp4,mkv,webm,mov" data-i18n="chipVid">视频</button>
+        <button class="tab" data-rs-chip="ext:pdf" data-i18n="chipPdf">PDF</button>
+        <button class="tab" data-rs-chip="size>10mb" data-i18n="chipBig">大文件 >10MB</button>
+        <button class="tab" data-rs-chip="" data-i18n="chipReset">重置</button>
+      </div>
+      <div class="inbox-list" id="rsList"><div class="empty" data-i18n="rsEmptyHint">输入关键词或直接点检索浏览授权目录</div></div>
     </div>
   </section>
 
   <section class="grid2">
     <div class="card">
-      <h2 class="title">手机 → 电脑 流式上传 <small>支持大文件拖拽与进度条</small></h2>
+      <h2 class="title"><span data-i18n="uploadTitle">上传到电脑</span> <small data-i18n="uploadSub">拖拽 / 粘贴截图 · 流式落盘</small></h2>
       <div class="dropzone" id="dropzone">
-        <strong>点击选择文件，或直接拖放到这里</strong>
-        <p id="upHint">支持多文件流式上传，不占内存</p>
+        <strong data-i18n="dropTitle">点击选择、拖放文件，或按 Ctrl+V 粘贴截图</strong>
+        <p id="upHint"></p>
         <input type="file" id="upFile" multiple style="display:none">
       </div>
       <div class="progress" id="upProgWrap"><div class="progress-bar" id="upProgBar"></div></div>
       <div class="row">
-        <button class="btn primary" id="upBtn">开始上传</button>
-        <button class="btn ghost" id="tdRecvBtn">拉取 Taildrop 收件箱</button>
+        <button class="btn primary" id="upBtn" data-i18n="uploadBtn">开始上传</button>
+        <button class="btn ghost" id="tdRecvBtn" data-i18n="taildropRecv">拉取 Taildrop 收件箱</button>
       </div>
     </div>
 
     <div class="card">
-      <h2 class="title">剪贴板 / 文本快传 <small>PC 与手机互传链接与片段</small></h2>
-      <textarea id="noteInput" placeholder="粘贴链接、命令或文本…"></textarea>
+      <h2 class="title"><span data-i18n="clipTitle">剪贴板 / 文本快传</span> <small data-i18n="clipSub">跨设备共享链接与片段</small></h2>
+      <textarea id="noteInput" data-i18n-ph="notePh" placeholder="粘贴链接、命令或文本…"></textarea>
       <div class="row">
-        <button class="btn primary" id="noteSaveBtn">保存文本</button>
-        <button class="btn blue" id="notePushBtn">保存并推 LocalSend</button>
+        <button class="btn primary" id="noteSaveBtn" data-i18n="saveNote">保存文本</button>
+        <button class="btn blue" id="notePushBtn" data-i18n="savePushNote">保存并推 LocalSend</button>
       </div>
     </div>
   </section>
@@ -989,40 +1217,214 @@ PAGE_HTML = r"""<!doctype html>
   <section>
     <div class="card">
       <h2 class="title">
-        <span>发送队列 <small id="fileCount"></small></span>
-        <button class="btn ghost sm" id="clearDoneBtn">清理已完成</button>
+        <span><span data-i18n="queueTitle">发送队列</span> <small id="fileCount"></small></span>
+        <button class="btn ghost sm" id="clearDoneBtn" data-i18n="clearDone">清理已完成</button>
       </h2>
       <div class="tabs" id="tabs">
-        <button class="tab active" data-filter="all">全部</button>
-        <button class="tab" data-filter="pending">待发送</button>
-        <button class="tab" data-filter="delivered">已送达</button>
-        <button class="tab" data-filter="failed">失败</button>
-        <input type="text" class="search" id="searchInput" placeholder="搜索文件名或设备…">
+        <button class="tab active" data-filter="all" data-i18n="tabAll">全部</button>
+        <button class="tab" data-filter="pending" data-i18n="tabPending">待发送</button>
+        <button class="tab" data-filter="delivered" data-i18n="tabDelivered">已送达</button>
+        <button class="tab" data-filter="failed" data-i18n="tabFailed">失败</button>
+        <input type="text" class="search" id="searchInput" data-i18n-ph="searchPh" placeholder="搜索文件名或设备…">
       </div>
-      <div class="files" id="files"><div class="empty">加载中…</div></div>
+      <div class="files" id="files"><div class="empty">—</div></div>
     </div>
   </section>
 
   <section class="grid2">
     <div class="card">
-      <h2 class="title">共享剪贴板记录 <small id="noteCount"></small></h2>
-      <div class="notes" id="notes"><div class="empty">暂无文本记录</div></div>
+      <h2 class="title"><span data-i18n="notesTitle">共享剪贴板记录</span> <small id="noteCount"></small></h2>
+      <div class="notes" id="notes"><div class="empty">—</div></div>
     </div>
 
     <div class="card">
-      <h2 class="title">电脑收件箱 (upload) <small id="inboxCount"></small></h2>
-      <div class="inbox-list" id="inbox"><div class="empty">暂无已接收文件</div></div>
+      <h2 class="title">
+        <span><span data-i18n="inboxTitle">电脑收件箱 (upload)</span> <small id="inboxCount"></small></span>
+        <a class="btn ghost sm" id="inboxZipBtn" href="/api/inbox/zip" data-i18n="inboxZip">打包下载 ZIP</a>
+      </h2>
+      <div class="inbox-list" id="inbox"><div class="empty">—</div></div>
     </div>
   </section>
 </div>
+
+<div class="modal-bg" id="modalBg" role="dialog" aria-modal="true">
+  <div class="modal">
+    <div class="modal-head">
+      <b id="modalTitle">Preview</b>
+      <button class="btn ghost sm" id="modalClose" data-i18n="close">关闭</button>
+    </div>
+    <div class="modal-body" id="modalBody"></div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
 (function(){
   'use strict';
   var $=function(id){return document.getElementById(id);};
-  var state={files:[],notes:[],inbox:[],status:{},filter:'all',query:''};
-  var STATUS_LABELS={pending:'等待中',sending:'发送中',delivered:'已送达',done:'已完成',failed:'失败'};
+  var state={files:[],notes:[],inbox:[],status:{},filter:'all',query:'',uploading:false};
+  var selectedFiles=[];
+
+  var I18N={
+    zh:{
+      pageTitle:'TailSendBox · Tailscale 文件与剪贴板中转站',
+      themeBtn:'🌓 主题',
+      refresh:'每 5 秒自动刷新',
+      authTitle:'需要访问口令', authPh:'输入 config.json 中的 auth_token', unlock:'解锁',
+      devicesTitle:'Tailscale 设备', statsTitle:'队列概况',
+      remoteSearchTitle:'远程设备文件检索', reindex:'刷新索引', rsQueryPh:'搜索电脑文件（支持 size>10mb / days:7 / path:目录）…',
+      rsExtPh:'后缀如 pdf', sortMtime:'最新', sortSize:'最大', sortName:'名称', searchBtn:'检索',
+      chip7d:'最近 7 天', chipImg:'图片', chipVid:'视频', chipPdf:'PDF', chipBig:'大文件 >10MB', chipReset:'重置',
+      rsEmptyHint:'输入关键词或直接点检索浏览授权目录', rsNoMatch:'未检索到匹配文件', rsAllRoots:'全部目录',
+      rsMetaFmt:function(m,tot){return '命中 '+m+' / 索引 '+tot+' 个文件';},
+      rsPush:'加入推送', rsReindexed:function(n){return '索引已更新（共 '+n+' 个文件）';},
+      rsQueued:'已加入推送队列',
+      uploadTitle:'上传到电脑', uploadSub:'拖拽 / Ctrl+V 粘贴截图 · 流式落盘',
+      dropTitle:'点击选择、拖放文件，或按 Ctrl+V 粘贴截图',
+      dropHint:'支持多文件流式上传，不占内存',
+      selectedHint:function(n){return '待上传队列：已选 '+n+' 个文件（点下方开始上传）';},
+      uploadBtn:'开始上传', taildropRecv:'拉取 Taildrop 收件箱',
+      clipTitle:'剪贴板 / 文本快传', clipSub:'跨设备共享链接与片段',
+      notePh:'粘贴链接、命令或文本…', saveNote:'保存文本', savePushNote:'保存并推 LocalSend',
+      queueTitle:'发送队列', clearDone:'清理已完成',
+      tabAll:'全部', tabPending:'待发送', tabDelivered:'已送达', tabFailed:'失败',
+      searchPh:'搜索文件名或设备…',
+      notesTitle:'共享剪贴板记录', inboxTitle:'电脑收件箱 (upload)', inboxZip:'打包下载 ZIP',
+      close:'关闭',
+      online:'在线', offline:'离线', noIp:'无 IP', unknownOs:'未知系统',
+      selfPrefix:'本机', tsUnavailable:'Tailscale 不可用',
+      serverUrlPrefix:'服务地址：', clickCopy:'（点击复制）',
+      onlineRatio:function(a,b){return a+'/'+b+' 在线';},
+      noDevices:'未配置 / 未发现设备',
+      stats:['总数','等待','发送中','已送达','失败'],
+      status:{pending:'等待中',sending:'发送中',delivered:'已送达',done:'已完成',failed:'失败'},
+      noFiles:'没有匹配的文件任务', noNotes:'暂无文本记录', noInbox:'暂无已接收文件',
+      itemsCount:function(a,b){return a+'/'+b+' 项';},
+      notesCount:function(n){return n+' 条';},
+      inboxCount:function(n){return n+' 个';},
+      target:'目标', created:'创建', attempts:'尝试', downloads:'下载', times:'次', err:'错误',
+      download:'下载', preview:'预览', copyLink:'复制链接', pushLs:'推 LocalSend', pushTd:'推 Taildrop',
+      retry:'重试', markDone:'标记完成', del:'删除', copy:'复制', qr:'二维码',
+      qrTitle:'扫码打开',
+      toastCopied:'已复制', toastNeedAuth:'需要输入访问口令',
+      toastSelectFirst:'请先选择或粘贴文件', toastEnterNote:'请先输入文本',
+      toastPasted:function(n){return '已粘贴 '+n+' 个文件到待上传区';},
+      toastWorking:'处理中…', toastDone:'操作完成', toastFail:'失败：',
+      toastSavedNote:'文本已保存', toastSavedPush:'已保存并尝试推送',
+      toastUploadDone:function(ok,fail){return '已上传到电脑：成功 '+ok+'，失败 '+fail;},
+      toastTdPull:'正在拉取 Taildrop 收件箱…',
+      toastTdGot:function(n){return '收到 '+n+' 个 Taildrop 文件';},
+      toastTdEmpty:'Taildrop 收件箱为空',
+      toastCleared:function(n){return '已清理 '+n+' 条记录';},
+      confirmDelTask:'确定删除该任务？', confirmDelInbox:'确定删除该收件箱文件？',
+      confirmClearDone:'确定清理所有已送达/已完成任务记录？',
+      uploadingStage:function(i,t,name,pct,spd){return '['+i+'/'+t+'] 正在上传到电脑 '+name+' · '+pct+'% ('+spd+')';},
+      langLabel:{auto:'🌐 自动',zh:'🌐 中文',en:'🌐 EN'}
+    },
+    en:{
+      pageTitle:'TailSendBox · Tailscale File & Clipboard Hub',
+      themeBtn:'🌓 Theme',
+      refresh:'Auto-refresh every 5s',
+      authTitle:'Authentication Required', authPh:'Enter auth_token from config.json', unlock:'Unlock',
+      devicesTitle:'Tailscale Devices', statsTitle:'Queue Overview',
+      remoteSearchTitle:'Remote Device File Search', reindex:'Reindex', rsQueryPh:'Search PC files (size>10mb / days:7 / path:dir)…',
+      rsExtPh:'Ext e.g. pdf', sortMtime:'Newest', sortSize:'Largest', sortName:'Name', searchBtn:'Search',
+      chip7d:'Last 7d', chipImg:'Images', chipVid:'Videos', chipPdf:'PDF', chipBig:'Large >10MB', chipReset:'Reset',
+      rsEmptyHint:'Enter keywords or click Search to browse allowed folders', rsNoMatch:'No matching files found', rsAllRoots:'All folders',
+      rsMetaFmt:function(m,tot){return m+' matched / '+tot+' indexed';},
+      rsPush:'Queue & Push', rsReindexed:function(n){return 'Index refreshed ('+n+' files)';},
+      rsQueued:'Added to transfer queue',
+      uploadTitle:'Upload to PC', uploadSub:'Drop / Ctrl+V paste · Streaming',
+      dropTitle:'Click, drop files here, or press Ctrl+V to paste screenshots',
+      dropHint:'Multi-file streaming upload with low memory usage',
+      selectedHint:function(n){return 'Staged: '+n+' file(s) ready to upload';},
+      uploadBtn:'Upload Now', taildropRecv:'Pull Taildrop Inbox',
+      clipTitle:'Clipboard / Text Drop', clipSub:'Share links & snippets across devices',
+      notePh:'Paste a link, command or note…', saveNote:'Save Text', savePushNote:'Save & Push LocalSend',
+      queueTitle:'Transfer Queue', clearDone:'Clear Done',
+      tabAll:'All', tabPending:'Pending', tabDelivered:'Delivered', tabFailed:'Failed',
+      searchPh:'Search filename or device…',
+      notesTitle:'Shared Clipboard', inboxTitle:'PC Inbox (upload)', inboxZip:'Download All ZIP',
+      close:'Close',
+      online:'Online', offline:'Offline', noIp:'No IP', unknownOs:'Unknown OS',
+      selfPrefix:'Host', tsUnavailable:'Tailscale unavailable',
+      serverUrlPrefix:'URL: ', clickCopy:' (click to copy)',
+      onlineRatio:function(a,b){return a+'/'+b+' online';},
+      noDevices:'No devices configured or discovered',
+      stats:['Total','Pending','Sending','Delivered','Failed'],
+      status:{pending:'Pending',sending:'Sending',delivered:'Delivered',done:'Done',failed:'Failed'},
+      noFiles:'No matching tasks', noNotes:'No clipboard notes yet', noInbox:'Inbox is empty',
+      itemsCount:function(a,b){return a+'/'+b;},
+      notesCount:function(n){return n+' item(s)';},
+      inboxCount:function(n){return n+' file(s)';},
+      target:'Target', created:'Created', attempts:'Attempts', downloads:'Downloads', times:'', err:'Error',
+      download:'Download', preview:'Preview', copyLink:'Copy Link', pushLs:'LocalSend', pushTd:'Taildrop',
+      retry:'Retry', markDone:'Mark Done', del:'Delete', copy:'Copy', qr:'QR',
+      qrTitle:'Scan QR Code',
+      toastCopied:'Copied', toastNeedAuth:'Auth token required',
+      toastSelectFirst:'Select or paste files first', toastEnterNote:'Enter text first',
+      toastPasted:function(n){return 'Staged '+n+' pasted file(s)';},
+      toastWorking:'Working…', toastDone:'Done', toastFail:'Failed: ',
+      toastSavedNote:'Note saved', toastSavedPush:'Saved & push requested',
+      toastUploadDone:function(ok,fail){return 'Uploaded to PC: '+ok+' ok, '+fail+' failed';},
+      toastTdPull:'Pulling Taildrop inbox…',
+      toastTdGot:function(n){return 'Received '+n+' Taildrop file(s)';},
+      toastTdEmpty:'Taildrop inbox is empty',
+      toastCleared:function(n){return 'Cleared '+n+' record(s)';},
+      confirmDelTask:'Delete this task?', confirmDelInbox:'Delete this inbox file?',
+      confirmClearDone:'Clear all delivered/done records?',
+      uploadingStage:function(i,t,name,pct,spd){return '['+i+'/'+t+'] Uploading to PC: '+name+' · '+pct+'% ('+spd+')';},
+      langLabel:{auto:'🌐 Auto',zh:'🌐 中文',en:'🌐 EN'}
+    }
+  };
+
+  var PREVIEW_EXTS={png:'img',jpg:'img',jpeg:'img',gif:'img',webp:'img',bmp:'img',
+    pdf:'frame',txt:'frame',md:'frame',json:'frame',log:'frame',csv:'frame',
+    mp4:'video',webm:'video',mov:'video',mp3:'audio',wav:'audio',ogg:'audio',m4a:'audio'};
+  function previewKind(name){
+    var m=String(name||'').toLowerCase().match(/\.([a-z0-9]+)$/);
+    return m?(PREVIEW_EXTS[m[1]]||''):'';
+  }
+
+  function resolveLang(pref){
+    if(pref==='zh'||pref==='en')return pref;
+    var list=(navigator.languages&&navigator.languages.length)?navigator.languages:[navigator.language||'en'];
+    for(var i=0;i<list.length;i++){
+      if(String(list[i]||'').toLowerCase().indexOf('zh')===0)return 'zh';
+    }
+    return 'en';
+  }
+  var langPref=localStorage.getItem('tsb_lang')||'auto';
+  if(['auto','zh','en'].indexOf(langPref)<0)langPref='auto';
+  var curLang=resolveLang(langPref);
+  function T(){return I18N[curLang];}
+
+  function applyLang(){
+    curLang=resolveLang(langPref);
+    var dict=T();
+    document.documentElement.lang=curLang==='zh'?'zh-CN':'en';
+    document.title=dict.pageTitle;
+    $('langBtn').textContent=dict.langLabel[langPref];
+    $('themeBtn').textContent=dict.themeBtn;
+    $('refreshLbl').textContent=dict.refresh;
+    Array.prototype.forEach.call(document.querySelectorAll('[data-i18n]'),function(el){
+      var k=el.getAttribute('data-i18n');if(dict[k])el.textContent=dict[k];
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-i18n-ph]'),function(el){
+      var k=el.getAttribute('data-i18n-ph');if(dict[k])el.placeholder=dict[k];
+    });
+    if(!state.uploading){
+      $('upHint').textContent=selectedFiles.length?dict.selectedHint(selectedFiles.length):dict.dropHint;
+    }
+    renderStatus();renderFiles();renderNotes();renderInbox();renderSearch();
+  }
+  $('langBtn').addEventListener('click',function(){
+    var order=['auto','zh','en'];
+    langPref=order[(order.indexOf(langPref)+1)%order.length];
+    try{localStorage.setItem('tsb_lang',langPref);}catch(e){}
+    applyLang();
+  });
 
   // Theme
   var savedTheme=localStorage.getItem('tsb_theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');
@@ -1030,7 +1432,7 @@ PAGE_HTML = r"""<!doctype html>
   $('themeBtn').addEventListener('click',function(){
     var next=document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark';
     document.documentElement.setAttribute('data-theme',next);
-    localStorage.setItem('tsb_theme',next);
+    try{localStorage.setItem('tsb_theme',next);}catch(e){}
   });
 
   function getToken(){return localStorage.getItem('tsb_token')||'';}
@@ -1051,7 +1453,7 @@ PAGE_HTML = r"""<!doctype html>
     var u=['KB','MB','GB','TB'],i=-1;do{n/=1024;i++;}while(n>=1024&&i<u.length-1);
     return n.toFixed(n>=10?1:2)+' '+u[i];}
   function fmtTime(t){if(!t)return '—';var d=new Date(t*1000);
-    return isNaN(d.getTime())?'—':d.toLocaleString('zh-CN',{hour12:false});}
+    return isNaN(d.getTime())?'—':d.toLocaleString(curLang==='zh'?'zh-CN':'en-US',{hour12:false});}
   function toast(msg){var el=$('toast');el.textContent=msg;el.classList.add('show');
     clearTimeout(toast._t);toast._t=setTimeout(function(){el.classList.remove('show');},2400);}
   function copyText(text){
@@ -1062,11 +1464,34 @@ PAGE_HTML = r"""<!doctype html>
     return Promise.resolve();
   }
 
+  // Modal helpers (QR & Preview)
+  function openModal(title,html){
+    $('modalTitle').textContent=title;
+    $('modalBody').innerHTML=html;
+    $('modalBg').classList.add('open');
+  }
+  function closeModal(){$('modalBg').classList.remove('open');$('modalBody').innerHTML='';}
+  $('modalClose').addEventListener('click',closeModal);
+  $('modalBg').addEventListener('click',function(e){if(e.target===this)closeModal();});
+  document.addEventListener('keydown',function(e){if(e.key==='Escape')closeModal();});
+
+  function showQr(url){
+    var src='/api/qr?text='+encodeURIComponent(url);
+    openModal(T().qrTitle,'<img class="qr-img" src="'+esc(src)+'" alt="QR"><div class="meta" style="margin-top:10px">'+esc(url)+'</div>');
+  }
+  function showPreview(name,url){
+    var kind=previewKind(name),src=url+(url.indexOf('?')>=0?'&':'?')+'inline=1';
+    if(kind==='img')openModal(name,'<img src="'+esc(src)+'" alt="'+esc(name)+'">');
+    else if(kind==='video')openModal(name,'<video controls autoplay src="'+esc(src)+'"></video>');
+    else if(kind==='audio')openModal(name,'<audio controls autoplay src="'+esc(src)+'"></audio>');
+    else openModal(name,'<iframe src="'+esc(src)+'" sandbox=""></iframe>');
+  }
+
   function api(url,opts){
     opts=opts||{};
     opts.headers=authHeaders(opts.headers);
     return fetch(url,opts).then(function(r){
-      if(r.status===401){$('authBox').style.display='block';throw new Error('需要输入访问口令');}
+      if(r.status===401){$('authBox').style.display='block';throw new Error(T().toastNeedAuth);}
       $('authBox').style.display='none';
       return r.json().catch(function(){return {};}).then(function(j){
         if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j;
@@ -1077,36 +1502,41 @@ PAGE_HTML = r"""<!doctype html>
   $('tokenSave').addEventListener('click',function(){
     var v=$('tokenInput').value.trim();
     localStorage.setItem('tsb_token',v);
-    document.cookie='tsb_token='+encodeURIComponent(v)+'; path=/; SameSite=Lax';
+    syncTokenCookie();
     poll();
   });
 
   $('serverUrl').addEventListener('click',function(){
     var url=(state.status&&state.status.server_url)||location.origin;
-    copyText(url).then(function(){toast('服务地址已复制：'+url);});
+    copyText(url).then(function(){toast(T().toastCopied+': '+url);});
+  });
+  $('serverQrBtn').addEventListener('click',function(){
+    var url=(state.status&&state.status.server_url)||location.origin;
+    showQr(url);
   });
 
   function renderStatus(){
-    var s=state.status||{},self=s.self||{},devs=s.devices||[],st=s.stats||{};
+    var d=T(),s=state.status||{},self=s.self||{},devs=s.devices||[],st=s.stats||{};
     $('selfInfo').textContent=self.ip4
-      ? ('本机 '+self.hostname+' · '+self.ip4+' · '+(self.online?'在线':'离线'))
-      : ('Tailscale 不可用'+(s.tailscale_error?'：'+s.tailscale_error:''));
+      ? (d.selfPrefix+' '+self.hostname+' · '+self.ip4+' · '+(self.online?d.online:d.offline))
+      : (d.tsUnavailable+(s.tailscale_error?' : '+s.tailscale_error:''));
     $('pulse').className='dot'+(self.online?'':' off');
-    $('serverUrl').textContent='服务地址：'+(s.server_url||location.origin)+' (点击复制)';
-    $('updated').textContent=new Date().toLocaleTimeString('zh-CN',{hour12:false});
-    $('devCount').textContent=devs.filter(function(d){return d.online;}).length+'/'+devs.length+' 在线';
-    $('devices').innerHTML=devs.length?devs.map(function(d){
-      return '<div class="dev"><span class="dot'+(d.online?'':' off')+'"></span>'
-        +'<div><b>'+esc(d.name||d.hostname)+'</b><br><span>'
-        +esc(d.ip4||'无 IP')+' · '+esc(d.os||'未知系统')+'</span></div></div>';
-    }).join(''):'<div class="empty">未配置 / 未发现设备</div>';
-    var order=[['total','总数'],['pending','等待'],['sending','发送'],['delivered','已送达'],['failed','失败']];
-    $('stats').innerHTML=order.map(function(p,i){
-      return '<div class="stat s'+i+'"><b>'+(st[p[0]]||0)+'</b><span>'+p[1]+'</span></div>';
+    $('serverUrl').textContent=d.serverUrlPrefix+(s.server_url||location.origin)+d.clickCopy;
+    $('updated').textContent=new Date().toLocaleTimeString(curLang==='zh'?'zh-CN':'en-US',{hour12:false});
+    $('devCount').textContent=d.onlineRatio(devs.filter(function(x){return x.online;}).length,devs.length);
+    $('devices').innerHTML=devs.length?devs.map(function(x){
+      return '<div class="dev"><span class="dot'+(x.online?'':' off')+'"></span>'
+        +'<div><b>'+esc(x.name||x.hostname)+'</b><br><span>'
+        +esc(x.ip4||d.noIp)+' · '+esc(x.os||d.unknownOs)+'</span></div></div>';
+    }).join(''):'<div class="empty">'+esc(d.noDevices)+'</div>';
+    var keys=['total','pending','sending','delivered','failed'];
+    $('stats').innerHTML=keys.map(function(k,i){
+      return '<div class="stat s'+i+'"><b>'+(st[k]||0)+'</b><span>'+esc(d.stats[i])+'</span></div>';
     }).join('');
   }
 
   function renderFiles(){
+    var d=T();
     var fs=(state.files||[]).filter(function(t){
       var st=t.status||'pending';
       if(state.filter==='pending'&&st!=='pending'&&st!=='sending')return false;
@@ -1119,55 +1549,65 @@ PAGE_HTML = r"""<!doctype html>
       }
       return true;
     });
-    $('fileCount').textContent=fs.length+'/'+(state.files||[]).length+' 项';
-    if(!fs.length){$('files').innerHTML='<div class="empty">没有匹配的文件任务</div>';return;}
+    $('fileCount').textContent=d.itemsCount(fs.length,(state.files||[]).length);
+    if(!fs.length){$('files').innerHTML='<div class="empty">'+esc(d.noFiles)+'</div>';return;}
     $('files').innerHTML=fs.map(function(t){
       var st=t.status||'pending';
       var dl=location.origin+'/dl/'+encodeURIComponent(t.id);
       var ch=t.channel_used?'<span class="badge">'+esc(t.channel_used)+'</span>':'';
-      var err=t.last_error?'<div class="meta" style="color:var(--bad)">错误：'+esc(t.last_error)+'</div>':'';
+      var err=t.last_error?'<div class="meta" style="color:var(--bad)">'+esc(d.err)+': '+esc(t.last_error)+'</div>':'';
+      var prevBtn=previewKind(t.file_name)
+        ? '<button class="btn ghost sm" data-act="preview" data-name="'+esc(t.file_name)+'" data-url="'+esc(dl)+'">'+esc(d.preview)+'</button>'
+        : '';
       return '<div class="file">'
         +'<div class="fname">'+esc(t.file_name)+'</div>'
         +'<div class="badges"><span class="badge">'+esc(t.source||'manual')+'</span>'
-        +'<span class="badge st-'+esc(st)+'">'+esc(STATUS_LABELS[st]||st)+'</span>'+ch+'</div>'
-        +'<div class="meta">'+fmtSize(t.size)+' · 目标：'+esc(t.target_device)
-        +' · 创建 '+fmtTime(t.created_at)+' · 尝试 '+(t.attempts||0)
-        +' 次 · 下载 '+(t.download_count||0)+' 次</div>'+err
+        +'<span class="badge st-'+esc(st)+'">'+esc(d.status[st]||st)+'</span>'+ch+'</div>'
+        +'<div class="meta">'+fmtSize(t.size)+' · '+esc(d.target)+': '+esc(t.target_device)
+        +' · '+esc(d.created)+' '+fmtTime(t.created_at)+' · '+esc(d.attempts)+' '+(t.attempts||0)
+        +(d.times?' '+d.times:'')+' · '+esc(d.downloads)+' '+(t.download_count||0)+(d.times?' '+d.times:'')+'</div>'+err
         +'<div class="acts">'
-        +'<a class="btn primary sm" href="'+esc(dl)+'">下载</a>'
-        +'<button class="btn ghost sm" data-act="copy" data-url="'+esc(dl)+'">复制链接</button>'
-        +'<button class="btn blue sm" data-act="localsend" data-id="'+esc(t.id)+'">推 LocalSend</button>'
-        +'<button class="btn blue sm" data-act="taildrop" data-id="'+esc(t.id)+'">推 Taildrop</button>'
-        +'<button class="btn ghost sm" data-act="retry" data-id="'+esc(t.id)+'">重试</button>'
-        +'<button class="btn ghost sm" data-act="delivered" data-id="'+esc(t.id)+'">标记完成</button>'
-        +'<button class="btn danger sm" data-act="delete" data-id="'+esc(t.id)+'">删除</button>'
+        +'<a class="btn primary sm" href="'+esc(dl)+'">'+esc(d.download)+'</a>'
+        +prevBtn
+        +'<button class="btn ghost sm" data-act="copy" data-url="'+esc(dl)+'">'+esc(d.copyLink)+'</button>'
+        +'<button class="btn ghost sm" data-act="qr" data-url="'+esc(dl)+'">'+esc(d.qr)+'</button>'
+        +'<button class="btn blue sm" data-act="localsend" data-id="'+esc(t.id)+'">'+esc(d.pushLs)+'</button>'
+        +'<button class="btn blue sm" data-act="taildrop" data-id="'+esc(t.id)+'">'+esc(d.pushTd)+'</button>'
+        +'<button class="btn ghost sm" data-act="retry" data-id="'+esc(t.id)+'">'+esc(d.retry)+'</button>'
+        +'<button class="btn ghost sm" data-act="delivered" data-id="'+esc(t.id)+'">'+esc(d.markDone)+'</button>'
+        +'<button class="btn danger sm" data-act="delete" data-id="'+esc(t.id)+'">'+esc(d.del)+'</button>'
         +'</div></div>';
     }).join('');
   }
 
   function renderNotes(){
-    var ns=state.notes||[];
-    $('noteCount').textContent=ns.length+' 条';
-    if(!ns.length){$('notes').innerHTML='<div class="empty">暂无文本记录</div>';return;}
+    var d=T(),ns=state.notes||[];
+    $('noteCount').textContent=d.notesCount(ns.length);
+    if(!ns.length){$('notes').innerHTML='<div class="empty">'+esc(d.noNotes)+'</div>';return;}
     $('notes').innerHTML=ns.map(function(n){
       return '<div class="note"><p class="note-body">'+esc(n.content)+'</p>'
         +'<div class="meta">'+esc(n.source||'web')+' · '+fmtTime(n.created_at)+'</div>'
         +'<div class="acts">'
-        +'<button class="btn primary sm" data-note-copy="'+esc(n.id)+'">复制</button>'
-        +'<button class="btn danger sm" data-note-del="'+esc(n.id)+'">删除</button>'
+        +'<button class="btn primary sm" data-note-copy="'+esc(n.id)+'">'+esc(d.copy)+'</button>'
+        +'<button class="btn danger sm" data-note-del="'+esc(n.id)+'">'+esc(d.del)+'</button>'
         +'</div></div>';
     }).join('');
   }
 
   function renderInbox(){
-    var items=state.inbox||[];
-    $('inboxCount').textContent=items.length+' 个';
-    if(!items.length){$('inbox').innerHTML='<div class="empty">暂无已接收文件</div>';return;}
+    var d=T(),items=state.inbox||[];
+    $('inboxCount').textContent=d.inboxCount(items.length);
+    if(!items.length){$('inbox').innerHTML='<div class="empty">'+esc(d.noInbox)+'</div>';return;}
     $('inbox').innerHTML=items.map(function(f){
       var url='/inbox/'+encodeURIComponent(f.name);
+      var prev=f.previewable?'<button class="btn ghost sm" data-inbox-prev="'+esc(f.name)+'" data-url="'+esc(url)+'">'+esc(d.preview)+'</button>':'';
       return '<div class="inbox-item"><div><div class="fname">'+esc(f.name)+'</div>'
         +'<div class="meta">'+fmtSize(f.size)+' · '+fmtTime(f.mtime)+'</div></div>'
-        +'<a class="btn ghost sm" href="'+esc(url)+'">下载</a></div>';
+        +'<div class="acts" style="margin-top:0">'
+        +prev
+        +'<a class="btn ghost sm" href="'+esc(url)+'">'+esc(d.download)+'</a>'
+        +'<button class="btn danger sm" data-inbox-del="'+esc(f.name)+'">'+esc(d.del)+'</button>'
+        +'</div></div>';
     }).join('');
   }
 
@@ -1186,8 +1626,10 @@ PAGE_HTML = r"""<!doctype html>
   $('files').addEventListener('click',function(e){
     var b=e.target.closest('button[data-act]');if(!b)return;
     var id=b.getAttribute('data-id'),act=b.getAttribute('data-act');
-    if(act==='copy'){copyText(b.getAttribute('data-url')).then(function(){toast('下载链接已复制');});return;}
-    if(act==='delete'&&!confirm('确定删除该任务？'))return;
+    if(act==='copy'){copyText(b.getAttribute('data-url')).then(function(){toast(T().toastCopied);});return;}
+    if(act==='qr'){showQr(b.getAttribute('data-url'));return;}
+    if(act==='preview'){showPreview(b.getAttribute('data-name'),b.getAttribute('data-url'));return;}
+    if(act==='delete'&&!confirm(T().confirmDelTask))return;
     var url,opts;
     if(act==='localsend'||act==='taildrop'){
       url='/api/push/'+encodeURIComponent(id);
@@ -1196,31 +1638,44 @@ PAGE_HTML = r"""<!doctype html>
       url='/api/mark/'+encodeURIComponent(id);
       opts={method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:act})};
     }
-    b.disabled=true;toast('处理中…');
-    api(url,opts).then(function(){toast('操作完成');return poll();})
-      .catch(function(err){toast('失败：'+err.message);})
+    b.disabled=true;toast(T().toastWorking);
+    api(url,opts).then(function(){toast(T().toastDone);return poll();})
+      .catch(function(err){toast(T().toastFail+err.message);})
       .then(function(){b.disabled=false;});
   });
 
   $('clearDoneBtn').addEventListener('click',function(){
-    if(!confirm('确定清理所有已送达/已完成任务记录？'))return;
+    if(!confirm(T().confirmClearDone))return;
     api('/api/clear-done',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({delete_files:false})})
-      .then(function(r){toast('已清理 '+r.cleared+' 条记录');return poll();})
-      .catch(function(err){toast('失败：'+err.message);});
+      .then(function(r){toast(T().toastCleared(r.cleared));return poll();})
+      .catch(function(err){toast(T().toastFail+err.message);});
+  });
+
+  // Inbox actions
+  $('inbox').addEventListener('click',function(e){
+    var p=e.target.closest('button[data-inbox-prev]');
+    if(p){showPreview(p.getAttribute('data-inbox-prev'),p.getAttribute('data-url'));return;}
+    var d=e.target.closest('button[data-inbox-del]');
+    if(d){
+      if(!confirm(T().confirmDelInbox))return;
+      api('/api/inbox/delete/'+encodeURIComponent(d.getAttribute('data-inbox-del')),{method:'POST'})
+        .then(function(){toast(T().toastDone);return poll();})
+        .catch(function(err){toast(T().toastFail+err.message);});
+    }
   });
 
   // Notes
   function submitNote(push){
     var content=$('noteInput').value.trim();
-    if(!content){toast('请先输入文本');return;}
+    if(!content){toast(T().toastEnterNote);return;}
     var payload={content:content,source:'web'};
     if(push)payload.push_device='all';
     api('/api/notes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
-      .then(function(r){
+      .then(function(){
         $('noteInput').value='';
-        toast(push?'已保存并尝试推送':'文本已保存');
+        toast(push?T().toastSavedPush:T().toastSavedNote);
         return poll();
-      }).catch(function(err){toast('失败：'+err.message);});
+      }).catch(function(err){toast(T().toastFail+err.message);});
   }
   $('noteSaveBtn').addEventListener('click',function(){submitNote(false);});
   $('notePushBtn').addEventListener('click',function(){submitNote(true);});
@@ -1229,38 +1684,51 @@ PAGE_HTML = r"""<!doctype html>
     if(c){
       var id=c.getAttribute('data-note-copy');
       var item=(state.notes||[]).find(function(x){return x.id===id;});
-      if(item)copyText(item.content).then(function(){toast('已复制到剪贴板');});
+      if(item)copyText(item.content).then(function(){toast(T().toastCopied);});
       return;
     }
     var d=e.target.closest('button[data-note-del]');
     if(d){
       api('/api/notes/delete/'+encodeURIComponent(d.getAttribute('data-note-del')),{method:'POST'})
-        .then(function(){toast('已删除');return poll();})
-        .catch(function(err){toast('失败：'+err.message);});
+        .then(function(){toast(T().toastDone);return poll();})
+        .catch(function(err){toast(T().toastFail+err.message);});
     }
   });
 
-  // Streaming upload with progress bar & drag-and-drop
-  var selectedFiles=[];
+  // Streaming upload + Drag & Drop + Safe Ctrl+V paste-to-queue
   var dz=$('dropzone'),upFile=$('upFile');
+  function setStaged(list){
+    selectedFiles=selectedFiles.concat(list);
+    if(!state.uploading){
+      $('upHint').textContent=selectedFiles.length?T().selectedHint(selectedFiles.length):T().dropHint;
+    }
+  }
   dz.addEventListener('click',function(){upFile.click();});
   dz.addEventListener('dragover',function(e){e.preventDefault();dz.classList.add('drag');});
   dz.addEventListener('dragleave',function(){dz.classList.remove('drag');});
   dz.addEventListener('drop',function(e){
     e.preventDefault();dz.classList.remove('drag');
-    selectedFiles=Array.prototype.slice.call(e.dataTransfer.files||[]);
-    $('upHint').textContent=selectedFiles.length?('已选择 '+selectedFiles.length+' 个文件'):'支持多文件流式上传';
+    selectedFiles=[];setStaged(Array.prototype.slice.call(e.dataTransfer.files||[]));
   });
   upFile.addEventListener('change',function(){
-    selectedFiles=Array.prototype.slice.call(upFile.files||[]);
-    $('upHint').textContent=selectedFiles.length?('已选择 '+selectedFiles.length+' 个文件'):'支持多文件流式上传';
+    selectedFiles=[];setStaged(Array.prototype.slice.call(upFile.files||[]));
+  });
+  document.addEventListener('paste',function(e){
+    if($('modalBg').classList.contains('open'))return;
+    var el=document.activeElement;
+    if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA'||el.isContentEditable))return;
+    var cd=e.clipboardData;
+    if(!cd||!cd.files||!cd.files.length)return;
+    var files=Array.prototype.slice.call(cd.files);
+    setStaged(files);
+    toast(T().toastPasted(files.length));
   });
 
   function uploadOne(file,idx,total){
     return new Promise(function(resolve){
       var xhr=new XMLHttpRequest();
       var start=Date.now();
-      xhr.open('POST','/api/upload?name='+encodeURIComponent(file.name),true);
+      xhr.open('POST','/api/upload?name='+encodeURIComponent(file.name||'pasted.bin'),true);
       xhr.setRequestHeader('Content-Type','application/octet-stream');
       var tok=getToken();if(tok)xhr.setRequestHeader('Authorization','Bearer '+tok);
       xhr.upload.onprogress=function(ev){
@@ -1269,7 +1737,7 @@ PAGE_HTML = r"""<!doctype html>
           var elapsed=Math.max(0.1,(Date.now()-start)/1000);
           var speed=fmtSize(ev.loaded/elapsed)+'/s';
           $('upProgBar').style.width=pct+'%';
-          $('upHint').textContent='['+(idx+1)+'/'+total+'] '+file.name+' · '+pct+'% ('+speed+')';
+          $('upHint').textContent=T().uploadingStage(idx+1,total,file.name,pct,speed);
         }
       };
       xhr.onload=function(){resolve(xhr.status>=200&&xhr.status<300);};
@@ -1279,8 +1747,8 @@ PAGE_HTML = r"""<!doctype html>
   }
 
   $('upBtn').addEventListener('click',function(){
-    if(!selectedFiles.length){toast('请先选择文件');return;}
-    var btn=this;btn.disabled=true;
+    if(!selectedFiles.length){toast(T().toastSelectFirst);return;}
+    var btn=this;btn.disabled=true;state.uploading=true;
     $('upProgWrap').style.display='block';
     var files=selectedFiles.slice(),ok=0,fail=0;
     files.reduce(function(p,f,i){
@@ -1288,21 +1756,100 @@ PAGE_HTML = r"""<!doctype html>
         return uploadOne(f,i,files.length).then(function(r){if(r)ok++;else fail++;});
       });
     },Promise.resolve()).then(function(){
-      toast('上传完成：成功 '+ok+'，失败 '+fail);
+      toast(T().toastUploadDone(ok,fail));
       $('upProgWrap').style.display='none';$('upProgBar').style.width='0%';
-      $('upHint').textContent='支持多文件流式上传，不占内存';
-      selectedFiles=[];upFile.value='';btn.disabled=false;poll();
+      selectedFiles=[];upFile.value='';state.uploading=false;btn.disabled=false;
+      $('upHint').textContent=T().dropHint;
+      poll();
     });
   });
 
   $('tdRecvBtn').addEventListener('click',function(){
-    var btn=this;btn.disabled=true;toast('正在拉取 Taildrop 收件箱…');
+    var btn=this;btn.disabled=true;toast(T().toastTdPull);
     api('/api/taildrop/receive',{method:'POST'}).then(function(r){
       var n=(r.files||[]).length;
-      toast(n?('收到 '+n+' 个 Taildrop 文件'):'Taildrop 收件箱为空');
+      toast(n?T().toastTdGot(n):T().toastTdEmpty);
       return poll();
-    }).catch(function(err){toast('拉取失败：'+err.message);})
+    }).catch(function(err){toast(T().toastFail+err.message);})
       .then(function(){btn.disabled=false;});
+  });
+
+  // Remote file search
+  var rsState={roots:[],items:[],total_matched:0,indexed_count:0,loaded:false};
+  function renderSearch(){
+    var d=T();
+    var sel=$('rsRoot'),curVal=sel.value;
+    var opts='<option value="">'+esc(d.rsAllRoots)+'</option>'+rsState.roots.map(function(r){
+      return '<option value="'+esc(r.id)+'">'+esc(r.name)+'</option>';
+    }).join('');
+    sel.innerHTML=opts;sel.value=curVal;
+    if(!rsState.loaded){
+      $('rsMeta').textContent='';
+      $('rsList').innerHTML='<div class="empty">'+esc(d.rsEmptyHint)+'</div>';
+      return;
+    }
+    $('rsMeta').textContent=d.rsMetaFmt(rsState.total_matched,rsState.indexed_count);
+    if(!rsState.items.length){
+      $('rsList').innerHTML='<div class="empty">'+esc(d.rsNoMatch)+'</div>';
+      return;
+    }
+    $('rsList').innerHTML=rsState.items.map(function(f){
+      var url='/api/search/dl?root='+encodeURIComponent(f.root_id)+'&path='+encodeURIComponent(f.rel_path);
+      var prev=f.previewable?'<button class="btn ghost sm" data-rs-prev="'+esc(f.name)+'" data-url="'+esc(url)+'">'+esc(d.preview)+'</button>':'';
+      return '<div class="inbox-item"><div><div class="fname">'+esc(f.name)+' <span class="badge">'+esc(f.root_name)+'</span></div>'
+        +'<div class="meta">'+esc(f.rel_path)+' · '+fmtSize(f.size)+' · '+fmtTime(f.mtime)+'</div></div>'
+        +'<div class="acts" style="margin-top:0">'
+        +prev
+        +'<a class="btn primary sm" href="'+esc(url)+'">'+esc(d.download)+'</a>'
+        +'<button class="btn blue sm" data-rs-push="'+esc(f.root_id)+'" data-path="'+esc(f.rel_path)+'">'+esc(d.rsPush)+'</button>'
+        +'</div></div>';
+    }).join('');
+  }
+  var rsSeq=0,rsTimer=null,rsComposing=false;
+  function runSearch(){
+    var seq=++rsSeq;
+    var q=$('rsQuery').value.trim(),root=$('rsRoot').value,ext=$('rsExt').value.trim(),sort=$('rsSort').value;
+    var url='/api/search?q='+encodeURIComponent(q)+'&root='+encodeURIComponent(root)+'&ext='+encodeURIComponent(ext)+'&sort='+encodeURIComponent(sort)+'&limit=50';
+    api(url).then(function(r){
+      if(seq!==rsSeq)return;
+      rsState.roots=r.roots||[];rsState.items=r.items||[];
+      rsState.total_matched=r.total_matched||0;rsState.indexed_count=r.indexed_count||0;
+      rsState.loaded=true;renderSearch();
+    }).catch(function(err){if(seq===rsSeq)toast(T().toastFail+err.message);});
+  }
+  function scheduleSearch(){clearTimeout(rsTimer);rsTimer=setTimeout(runSearch,300);}
+  $('rsBtn').addEventListener('click',runSearch);
+  $('rsRoot').addEventListener('change',runSearch);
+  $('rsSort').addEventListener('change',runSearch);
+  $('rsQuery').addEventListener('compositionstart',function(){rsComposing=true;});
+  $('rsQuery').addEventListener('compositionend',function(){rsComposing=false;scheduleSearch();});
+  $('rsQuery').addEventListener('input',function(){if(!rsComposing)scheduleSearch();});
+  $('rsQuery').addEventListener('keydown',function(e){if(e.key==='Enter')runSearch();});
+  $('rsChips').addEventListener('click',function(e){
+    var b=e.target.closest('button[data-rs-chip]');if(!b)return;
+    var val=b.getAttribute('data-rs-chip');
+    $('rsQuery').value=val;$('rsExt').value='';runSearch();
+  });
+  $('rsReindexBtn').addEventListener('click',function(){
+    var btn=this;btn.disabled=true;
+    api('/api/search/reindex',{method:'POST'}).then(function(r){
+      toast(T().rsReindexed(r.indexed_count||0));
+      runSearch();
+    }).catch(function(err){toast(T().toastFail+err.message);})
+      .then(function(){btn.disabled=false;});
+  });
+  $('rsList').addEventListener('click',function(e){
+    var p=e.target.closest('button[data-rs-prev]');
+    if(p){showPreview(p.getAttribute('data-rs-prev'),p.getAttribute('data-url'));return;}
+    var b=e.target.closest('button[data-rs-push]');
+    if(b){
+      b.disabled=true;
+      api('/api/search/enqueue',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({root_id:b.getAttribute('data-rs-push'),rel_path:b.getAttribute('data-path'),push:true})})
+        .then(function(){toast(T().rsQueued);return poll();})
+        .catch(function(err){toast(T().toastFail+err.message);})
+        .then(function(){b.disabled=false;});
+    }
   });
 
   function poll(){
@@ -1312,7 +1859,9 @@ PAGE_HTML = r"""<!doctype html>
         renderStatus();renderFiles();renderNotes();renderInbox();
       }).catch(function(err){console.warn(err);});
   }
+  applyLang();
   poll();
+  runSearch();
   setInterval(poll,5000);
 })();
 </script>

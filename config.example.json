@@ -16,6 +16,7 @@
   "outbox_dir": "",
   "upload_dir": "",
   "extra_watch_dirs": [],
+  "search_roots": [],
   "tailscale_exe": "",
   "devices": [
     {

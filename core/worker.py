@@ -82,14 +82,7 @@ class TailSendDaemon:
 
     def _already_queued(self, file_path: str, signature: tuple) -> bool:
         size, mtime = signature
-        for task in self.db.list_tasks(include_done=True):
-            if (
-                task.get("file_path") == file_path
-                and task.get("size") == size
-                and abs(float(task.get("mtime") or 0) - mtime) < 0.001
-            ):
-                return True
-        return False
+        return self.db.has_task_signature(file_path, size, mtime)
 
     def _default_mode(self) -> str:
         return str(self.cfg.get("default_mode") or self.cfg.get("mode") or "auto").lower()
@@ -149,7 +142,7 @@ class TailSendDaemon:
                         continue
                     for path in entries:
                         try:
-                            if not path.is_file():
+                            if path.is_symlink() or not path.is_file():
                                 continue
                             if path.suffix.lower() in IGNORE_SUFFIXES:
                                 continue

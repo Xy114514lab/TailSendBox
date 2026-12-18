@@ -39,6 +39,7 @@ DEFAULT_CONFIG = {
     "outbox_dir": str(BASE_DIR / "outbox"),
     "upload_dir": str(BASE_DIR / "upload"),
     "extra_watch_dirs": [],
+    "search_roots": [],
     "tailscale_exe": "",
     "devices": [],
 }
@@ -58,6 +59,7 @@ def load_config(config_path: str | Path | None = None) -> dict:
     cfg = dict(DEFAULT_CONFIG)
     cfg["devices"] = list(DEFAULT_CONFIG["devices"])
     cfg["extra_watch_dirs"] = list(DEFAULT_CONFIG["extra_watch_dirs"])
+    cfg["search_roots"] = list(DEFAULT_CONFIG["search_roots"])
     target_path = Path(config_path) if config_path is not None else CONFIG_PATH
     try:
         with target_path.open("r", encoding="utf-8") as fh:

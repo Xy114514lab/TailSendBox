@@ -3,11 +3,17 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
+import time
 
 try:
     from core.config import find_tailscale_exe
 except ImportError:
     from config import find_tailscale_exe
+
+_STATUS_CACHE_LOCK = threading.Lock()
+_STATUS_CACHE: dict[str, tuple[float, dict]] = {}
+_STATUS_TTL_SEC = 2.5
 
 
 def _first_ipv4(ips) -> str:
@@ -18,10 +24,28 @@ def _first_ipv4(ips) -> str:
     return ""
 
 
-def get_status(exe: str | None = None) -> dict:
+def get_status(exe: str | None = None, use_cache: bool = True) -> dict:
     exe = exe or find_tailscale_exe()
     if not exe:
         return {"ok": False, "self": {}, "peers": [], "error": "tailscale executable not found"}
+    cache_key = str(exe)
+    now = time.monotonic()
+    if use_cache:
+        with _STATUS_CACHE_LOCK:
+            cached = _STATUS_CACHE.get(cache_key)
+            if cached and (now - cached[0]) < _STATUS_TTL_SEC:
+                return cached[1]
+    with _STATUS_CACHE_LOCK:
+        if use_cache:
+            cached = _STATUS_CACHE.get(cache_key)
+            if cached and (time.monotonic() - cached[0]) < _STATUS_TTL_SEC:
+                return cached[1]
+        result_dict = _fetch_status(exe)
+        _STATUS_CACHE[cache_key] = (time.monotonic(), result_dict)
+        return result_dict
+
+
+def _fetch_status(exe: str) -> dict:
     try:
         result = subprocess.run(
             [exe, "status", "--json"],
