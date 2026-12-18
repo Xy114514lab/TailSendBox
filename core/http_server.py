@@ -185,7 +185,7 @@ class TailSendHTTPServer(ThreadingHTTPServer):
 
 
 class TailSendRequestHandler(BaseHTTPRequestHandler):
-    server_version = "TailSendBox/3.0"
+    server_version = "TailSendBox/3.1"
     protocol_version = "HTTP/1.1"
 
     # ---------- plumbing ----------
@@ -352,6 +352,11 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
                 {"Cache-Control": "no-store"},
             )
             return
+        if path.startswith("/assets/"):
+            if not self._guard(require_auth=False):
+                return
+            self._serve_asset(path[len("/assets/"):])
+            return
         if path == "/api/node":
             if not self._guard(require_auth=False):
                 return
@@ -459,6 +464,26 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not found"})
 
     # ---------- status, qr & inbox ----------
+
+    def _serve_asset(self, raw_name: str) -> None:
+        name = safe_filename(raw_name)
+        ext = Path(name).suffix.lower()
+        mime_map = {".png": "image/png", ".webp": "image/webp", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
+        ctype = mime_map.get(ext)
+        if not ctype:
+            self._send_json(404, {"error": "asset not found"})
+            return
+        assets_dir = (BASE_DIR / "assets").resolve()
+        target = (assets_dir / name).resolve()
+        if target.parent != assets_dir or not target.is_file():
+            self._send_json(404, {"error": "asset not found"})
+            return
+        try:
+            data = target.read_bytes()
+        except OSError:
+            self._send_json(404, {"error": "asset not found"})
+            return
+        self._send_bytes(200, data, ctype, {"Cache-Control": "public, max-age=86400"})
 
     def _caller_device(self, ts: dict | None = None) -> dict | None:
         ts_data = ts if ts is not None else get_status(self.app.cfg.get("tailscale_exe"))

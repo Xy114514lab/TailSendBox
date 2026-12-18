@@ -269,7 +269,7 @@ class TestHTTPService(unittest.TestCase):
         self.db.add_task(sample, "phone", mode="web")
         status, hdrs, raw = self._req("GET", "/api/files")
         self.assertEqual(status, 200)
-        self.assertEqual(hdrs.get("Server"), "TailSendBox/3.0")
+        self.assertEqual(hdrs.get("Server"), "TailSendBox/3.1")
         items = json.loads(raw)
         self.assertEqual(len(items), 1)
         self.assertNotIn("file_path", items[0])
@@ -288,6 +288,14 @@ class TestHTTPService(unittest.TestCase):
         )
         self.assertEqual(status, 413)
         self.assertEqual(hdrs.get("Connection", "").lower(), "close")
+
+        # Static mascot asset serves cleanly and blocks traversal
+        status, hdrs, data = self._req("GET", "/assets/mascot_idle.jpg")
+        self.assertEqual(status, 200)
+        self.assertIn("image/jpeg", hdrs.get("Content-Type", ""))
+        self.assertTrue(len(data) > 1000)
+        status, _, _ = self._req("GET", "/assets/..%2fconfig.json")
+        self.assertEqual(status, 404)
 
         # UI HTML does not embed ?token= query helper
         status, _, html = self._req("GET", "/")

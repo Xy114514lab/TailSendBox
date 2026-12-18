@@ -8,9 +8,10 @@
 
 ## 核心特性
 
-- **全新 v3.0 现代 Web UI（灵感源自 PairDrop / AirDrop / LocalSend）**：
-  - 清晰的 **4 标签信息架构**（**发送 / 传输 / 检索 / 剪贴板**），桌面端为玻璃拟态顶栏 + 胶囊导航，手机端自动切换底部原生 App 风格导航栏与浮动发送操作栏；
-  - **AirDrop / PairDrop 风格设备气泡舞台**：背景径向雷达线 + 设备类型图标 + 选中回弹动效 + 环形上传进度条，支持直接将文件拖到任意设备气泡上定向发送；
+- **全新 v3.1 现代 Web UI**：
+  - 清晰的 **4 标签信息架构**（**发送 / 传输 / 检索 / 剪贴板**），桌面端为 78% 半透明玻璃顶栏（带微亮上沿与滚动阴影）+ 胶囊导航，手机端自动切换底部原生 App 风格导航栏与浮动发送操作栏；
+  - **设备气泡舞台与磁吸交互**：背景径向雷达线 + 设备类型图标 + 拖拽 24px 磁吸吸附 + 选中回弹动效 + 环形上传进度条，支持直接将文件拖到任意设备气泡上定向发送；
+  - **Q 版助手状态伴侣 + 轻音效 + 动态标签页反馈**：页面角落内置原创 Q 版美少女小助手（实时播报上传进度、新文件待下载、完成欢呼与失败安抚，支持一键收起）、三层堆叠轻提示、默认静音的 Web Audio 合成轻音效、标签页标题计数与动态状态 Favicon；
   - **中 / 英双语实时切换**（跟随系统 / 中文 / English）与 **深 / 浅色主题**，切换不刷新页面、不丢待传队列；
   - **默认零门槛直连**：个人私有 Tailnet 内默认无需输入口令打开即用（多人共享 Tailnet 时仍可在 `config.json` 按需开启可选 `auth_token` + HttpOnly 会话）。
 - **零依赖开箱即用**：仅依赖 Python 3.10+ 标准库与系统 `tailscale` CLI，无需 Node.js、Docker 或第三方 pip 包。
@@ -169,13 +170,10 @@ Windows 下可直接用 `tailsend.cmd` 替代 `python tailsend.py`。
 python -m unittest discover -s tests -v
 ```
 
-## 开源致谢与灵感
+## 协议支持
 
-TailSendBox 的设计融合了开源社区多个优秀工具的理念：
-
-- [LocalSend](https://github.com/localsend/localsend) — LocalSend Protocol v2.1
-- [Tailscale](https://tailscale.com/) — Tailnet 与 Taildrop 能力
-- 交互与功能灵感参考了 Owldrop、Taildrop GUI、PairDrop、Tailtoss 等社区项目
+- [LocalSend Protocol v2.1](https://github.com/localsend/localsend) — 局域网/Tailnet 直传协议
+- [Tailscale Taildrop](https://tailscale.com/) — Tailnet 节点文件收发能力
 
 ## License
 
