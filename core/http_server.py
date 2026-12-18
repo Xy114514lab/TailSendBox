@@ -20,14 +20,14 @@ try:
     from core.config import BASE_DIR, DATA_DIR
     from core.localsend import send_text
     from core.qr import render_svg as render_qr_svg
-    from core.search import RemoteFileIndex, resolve_search_file
+    from core.search import RemoteFileIndex, resolve_search_file, task_path_allowed, _is_reparse_or_symlink
     from core.taildrop import receive_via_taildrop
     from core.tailscale import get_status, resolve_target_devices
 except ImportError:
     from config import BASE_DIR, DATA_DIR
     from localsend import send_text
     from qr import render_svg as render_qr_svg
-    from search import RemoteFileIndex, resolve_search_file
+    from search import RemoteFileIndex, resolve_search_file, task_path_allowed, _is_reparse_or_symlink
     from taildrop import receive_via_taildrop
     from tailscale import get_status, resolve_target_devices
 
@@ -185,15 +185,13 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         return max(1, mb) * 1024 * 1024
 
     def log_message(self, fmt: str, *args) -> None:
-        client = self.client_address[0] if self.client_address else "?"
-        msg = fmt % args
-        msg = re.sub(r"(?i)(token=)[^&\s]+", r"\1***", msg)
-        print(f"[http {client}] {msg}", flush=True)
+        # Request lines can include tokens, filenames, search terms and QR text.
+        print("[http] request", flush=True)
 
     def _guard(self, require_auth: bool = True) -> bool:
         client = self.client_address[0] if self.client_address else ""
         if not client_allowed(client):
-            print(f"[http] blocked client {client}", flush=True)
+            print(f"[http] blocked client", flush=True)
             self._send_json(403, {"error": "forbidden: client ip not allowed"})
             return False
         if not require_auth:
@@ -253,7 +251,21 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         include_body: bool = True,
         extra: dict | None = None,
     ) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        def public(value, nested=False):
+            if isinstance(value, list):
+                return [public(item, True) for item in value]
+            if isinstance(value, dict):
+                return {
+                    key: ("operation failed" if item and (
+                        key in ("last_error", "tailscale_error") or
+                        (key == "error" and (nested or "ok" in value))
+                    ) else public(item, True))
+                    for key, item in value.items()
+                    if key not in ("file_path", "stdout", "stderr")
+                }
+            return value
+
+        body = json.dumps(public(payload), ensure_ascii=False).encode("utf-8")
         headers = {"Cache-Control": "no-store"}
         if extra:
             headers.update(extra)
@@ -423,7 +435,7 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         try:
             svg = render_qr_svg(text)
         except ValueError as exc:
-            self._send_json(400, {"error": str(exc)})
+            self._send_json(400, {"error": "operation failed"})
             return
         self._send_bytes(
             200,
@@ -493,7 +505,7 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
                 key=lambda p: p.stat().st_mtime if p.is_file() else 0,
                 reverse=True,
             ):
-                if not entry.is_file() or entry.suffix.lower() in IGNORE_SUFFIXES:
+                if _is_reparse_or_symlink(entry) or not entry.is_file() or entry.suffix.lower() in IGNORE_SUFFIXES:
                     continue
                 try:
                     st = entry.stat()
@@ -519,7 +531,7 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         try:
             target.unlink()
         except OSError as exc:
-            self._send_json(500, {"error": str(exc)})
+            self._send_json(500, {"error": "operation failed"})
             return
         self._send_json(200, {"ok": True, "deleted": name})
 
@@ -529,7 +541,7 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         total_size = 0
         if upload_dir.is_dir():
             for entry in sorted(upload_dir.iterdir()):
-                if not entry.is_file() or entry.suffix.lower() in IGNORE_SUFFIXES:
+                if _is_reparse_or_symlink(entry) or not entry.is_file() or entry.suffix.lower() in IGNORE_SUFFIXES:
                     continue
                 try:
                     st = entry.stat()
@@ -565,6 +577,9 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         task = self.app.db.get_task(task_id)
         if task is None:
             self._send_json(404, {"error": "task not found"}, include_body)
+            return
+        if not task_path_allowed(self.app.cfg, task):
+            self._send_json(404, {"error": "file not found"}, include_body)
             return
         path = Path(task.get("file_path") or "")
         filename = task.get("file_name") or path.name or "download"
@@ -675,7 +690,7 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         except OSError as exc:
-            print(f"[http] stream error for {filename}: {exc}", flush=True)
+            print(f"[http] stream error", flush=True)
         return True
 
     @staticmethod
@@ -866,7 +881,7 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
             try:
                 target.write_bytes(payload)
             except OSError as exc:
-                self._send_json(500, {"error": str(exc)})
+                self._send_json(500, {"error": "operation failed"})
                 return
             written = len(payload)
         else:
@@ -894,10 +909,10 @@ class TailSendRequestHandler(BaseHTTPRequestHandler):
                 tmp_path.replace(target)
             except OSError as exc:
                 tmp_path.unlink(missing_ok=True)
-                self._send_json(500, {"error": str(exc)})
+                self._send_json(500, {"error": "operation failed"})
                 return
 
-        print(f"[http] uploaded {name} -> {target} ({written} bytes)", flush=True)
+        print(f"[http] uploaded ({written} bytes)", flush=True)
         self._send_json(
             200,
             {

@@ -7,12 +7,14 @@ from pathlib import Path
 
 try:
     from core.config import BASE_DIR, ensure_dirs
+    from core.search import task_path_allowed
     from core.db import QueueDB
     from core.localsend import probe_device, send_file
     from core.taildrop import send_via_taildrop
     from core.tailscale import get_status, resolve_target_devices
 except ImportError:
     from config import BASE_DIR, ensure_dirs
+    from search import task_path_allowed
     from db import QueueDB
     from localsend import probe_device, send_file
     from taildrop import send_via_taildrop
@@ -115,11 +117,11 @@ class TailSendDaemon:
             try:
                 task = self.db.add_task(path, target, mode=mode, source="watcher")
                 print(
-                    f"[watcher] queued {path.name} -> {target} ({task['id']})",
+                    f"[watcher] queued ({task['id']})",
                     flush=True,
                 )
             except OSError as exc:
-                print(f"[watcher] failed to enqueue {path}: {exc}", flush=True)
+                print(f"[watcher] failed to enqueue ({type(exc).__name__})", flush=True)
 
     def _backoff(self, task: dict) -> float:
         base = float(self.cfg.get("retry_backoff_sec") or 30)
@@ -168,7 +170,7 @@ class TailSendDaemon:
                         stable.pop(gone, None)
                         enqueued.discard(gone)
             except Exception as exc:
-                print(f"[watcher] error: {exc}", flush=True)
+                print(f"[watcher] error: {type(exc).__name__}", flush=True)
             self._stop.wait(interval)
 
     # ---------- auto pusher ----------
@@ -190,7 +192,7 @@ class TailSendDaemon:
                     ):
                         if alias:
                             reset += self.db.reset_retry_for_device(str(alias))
-                    print(f"[pusher] {key} back online, reset {reset} task(s)", flush=True)
+                    print(f"[pusher] device back online, reset {reset} task(s)", flush=True)
                 snapshot[key] = online
             self._online = snapshot
 
@@ -234,6 +236,9 @@ class TailSendDaemon:
                         "reason": "web 模式：等待手机通过 HTTP Range 下载"}
             mode = "auto"
 
+        if not task_path_allowed(self.cfg, task):
+            self.db.mark_failed(task_id, "file unavailable", self._backoff(task))
+            return {"ok": False, "error": "file unavailable"}
         self.db.mark_sending(task_id)
         file_path = task["file_path"]
         file_name = task.get("file_name") or Path(file_path).name
@@ -346,5 +351,5 @@ class TailSendDaemon:
                             break
                         self._push_task(task, status=status)
             except Exception as exc:
-                print(f"[pusher] error: {exc}", flush=True)
+                print(f"[pusher] error: {type(exc).__name__}", flush=True)
             self._stop.wait(interval)

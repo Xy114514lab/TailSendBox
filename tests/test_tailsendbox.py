@@ -285,7 +285,8 @@ class TestHTTPService(unittest.TestCase):
             self._req("GET", "/api/status?token=super-secret-value")
         logged = buf.getvalue()
         self.assertNotIn("super-secret-value", logged)
-        self.assertIn("token=***", logged)
+        self.assertNotIn("token=", logged)
+        self.assertNotIn("/api/status", logged)
 
     def test_qr_inline_preview_inbox_mgmt_and_remote_search(self):
         # QR SVG endpoint
@@ -381,6 +382,14 @@ class TestHTTPService(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertTrue(json.loads(raw)["ok"])
+
+        task_id = json.loads(raw)["task_id"]
+        self.db.mark_failed(task_id, str(docs))
+        _, _, marked = self._req("POST", "/api/mark/" + task_id, body=b'{"action":"retry"}')
+        with self.subTest("task metadata"):
+            self.assertNotIn(b'"file_path"', marked)
+        self.cfg["search_roots"] = []
+        self.assertEqual(self._req("GET", "/dl/" + task_id)[0], 404)
 
 
 class TestZipBundler(unittest.TestCase):

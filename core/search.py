@@ -146,7 +146,7 @@ def resolve_search_roots(cfg: dict) -> list[dict]:
             if isinstance(item, str) and item.strip():
                 p = Path(item.strip())
                 entries.append((p.name or f"root-{idx}", p))
-            elif isinstance(item, dict) and item.get("path"):
+            elif isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
                 p = Path(str(item["path"]).strip())
                 name = str(item.get("name") or p.name or f"root-{idx}").strip()
                 entries.append((name, p))
@@ -169,6 +169,10 @@ def resolve_search_roots(cfg: dict) -> list[dict]:
         except OSError:
             continue
         key = resolved.as_posix().casefold()
+        if any(part.casefold() in HARD_DENY_DIRS for part in resolved.parts):
+            continue
+        if any(fragment in key for fragment in HARD_DENY_PATH_PARTS):
+            continue
         if key in seen_paths or not resolved.is_dir():
             continue
         seen_paths.add(key)
@@ -189,7 +193,7 @@ def resolve_search_file(cfg: dict, root_id: str, rel_path: str) -> Path | None:
     if not cleaned or any(ord(ch) < 32 for ch in cleaned):
         return None
     parts = cleaned.split("/")
-    if any(not p or p in (".", "..") or ":" in p for p in parts):
+    if any(not p or p in (".", "..") or p.endswith((" ", ".")) or ":" in p for p in parts):
         return None
 
     # Enforce deny-list on every directory segment and the final filename
@@ -216,9 +220,24 @@ def resolve_search_file(cfg: dict, root_id: str, rel_path: str) -> Path | None:
         resolved.relative_to(root_dir)
     except (OSError, ValueError):
         return None
-    if _is_internal_app_path(resolved):
+    if resolved != cur or _is_internal_app_path(resolved):
         return None
     return resolved
+
+
+def task_path_allowed(cfg: dict, task: dict) -> bool:
+    """Recheck search grants on every use, including tasks from earlier runs."""
+    path = Path(task["file_path"])
+    if any(_is_reparse_or_symlink(p) for p in (path, *path.parents)):
+        return False
+    if task.get("source") != "search":
+        return True
+    for root in resolve_search_roots(cfg):
+        if path.is_relative_to(root["path"]):
+            rel = path.relative_to(root["path"]).as_posix()
+            if resolve_search_file(cfg, root["id"], rel) == path:
+                return True
+    return False
 
 
 def parse_query(query: str) -> dict:
