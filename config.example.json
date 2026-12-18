@@ -1,0 +1,28 @@
+{
+  "port": 53318,
+  "localsend_port": 53317,
+  "sender_alias": "TailSendBox-PC",
+  "default_target": "all",
+  "default_mode": "auto",
+  "prefer_localsend": true,
+  "fallback_taildrop": true,
+  "auto_push": true,
+  "poll_interval_sec": 5,
+  "watch_interval_sec": 3,
+  "max_attempts": 5,
+  "retry_backoff_sec": 30,
+  "auth_token": "",
+  "max_upload_mb": 2048,
+  "outbox_dir": "",
+  "upload_dir": "",
+  "extra_watch_dirs": [],
+  "tailscale_exe": "",
+  "devices": [
+    {
+      "name": "my-phone",
+      "fallback_ip": "100.64.0.2",
+      "os": "android",
+      "enabled": true
+    }
+  ]
+}

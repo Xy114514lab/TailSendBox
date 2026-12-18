@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+data/
+outbox/
+upload/
+config.json
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.log
+.venv/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
