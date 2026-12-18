@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tailsendbox"
-version = "2.2.0"
+version = "3.0.0"
 description = "Zero-dependency Tailscale file & clipboard transfer daemon with LocalSend v2.1, Taildrop, and RFC 7233 Web UI"
 readme = "README.md"
 license = { file = "LICENSE" }

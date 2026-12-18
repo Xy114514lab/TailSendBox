@@ -269,7 +269,7 @@ class TestHTTPService(unittest.TestCase):
         self.db.add_task(sample, "phone", mode="web")
         status, hdrs, raw = self._req("GET", "/api/files")
         self.assertEqual(status, 200)
-        self.assertEqual(hdrs.get("Server"), "TailSendBox/2.2")
+        self.assertEqual(hdrs.get("Server"), "TailSendBox/3.0")
         items = json.loads(raw)
         self.assertEqual(len(items), 1)
         self.assertNotIn("file_path", items[0])
