@@ -626,6 +626,7 @@ PAGE_HTML = r"""<!doctype html>
       toastCopied:'已复制', toastNeedAuth:'需要访问口令', toastSelectFirst:'请先选择文件',
       toastNeedTarget:'请至少选择一个目标设备', toastEnterNote:'请先输入文本',
       toastPasted:function(n){return '已暂存 '+n+' 个粘贴文件';},
+      toastSkipEmpty:function(name){return '已跳过空文件：'+name;},
       toastDropPeer:function(name,n){return '已暂存 '+n+' 个文件，目标已锁定为 '+name;},
       toastWorking:'处理中…', toastDone:'操作完成', toastFail:'失败：',
       toastSavedNote:'文本已保存', toastSavedPush:'已保存并推送',
@@ -671,6 +672,7 @@ PAGE_HTML = r"""<!doctype html>
       toastCopied:'Copied', toastNeedAuth:'Auth required', toastSelectFirst:'Select files first',
       toastNeedTarget:'Select at least one recipient device', toastEnterNote:'Enter text first',
       toastPasted:function(n){return 'Staged '+n+' pasted file(s)';},
+      toastSkipEmpty:function(name){return 'Skipped empty file: '+name;},
       toastDropPeer:function(name,n){return 'Staged '+n+' file(s) for '+name;},
       toastWorking:'Working…', toastDone:'Done', toastFail:'Failed: ',
       toastSavedNote:'Saved', toastSavedPush:'Saved & pushed',
@@ -918,15 +920,21 @@ PAGE_HTML = r"""<!doctype html>
   $('pickClearBtn').addEventListener('click',function(){state.picked={};renderStage();});
 
   // Staged files & Sticky Send Bar
+  var fileProg={};
   function stageFiles(files){
-    selectedFiles=selectedFiles.concat(files);
+    files.forEach(function(f){
+      if(!f||!f.size){toast(T().toastSkipEmpty(f?f.name:'file'));return;}
+      selectedFiles.push(f);
+    });
     renderStaged();
   }
   function renderStaged(){
     $('stagedList').innerHTML=selectedFiles.map(function(f,i){
+      var st=fileProg[i];
+      var badge=st!=null?'<span class="badge">'+(st==='ok'?'✓':(st==='fail'?'✗':st+'%'))+'</span>':'';
+      var rm=state.uploading?'':'<button type="button" class="staged-rm" data-rm-idx="'+i+'" aria-label="Remove">×</button>';
       return '<div class="staged-item"><span class="staged-name">'+esc(f.name)+'</span>'
-        +'<span class="staged-size">'+fmtSize(f.size)+'</span>'
-        +'<button type="button" class="staged-rm" data-rm-idx="'+i+'" aria-label="Remove">×</button></div>';
+        +badge+'<span class="staged-size">'+fmtSize(f.size)+'</span>'+rm+'</div>';
     }).join('');
     updateSendBar();
   }
@@ -983,6 +991,8 @@ PAGE_HTML = r"""<!doctype html>
           var spd=fmtSize(ev.loaded/Math.max(0.1,(Date.now()-start)/1000))+'/s';
           $('upProgBar').style.width=pct+'%';
           $('sendSummary').textContent=T().uploadingFmt(idx+1,total,pct,spd);
+          fileProg[idx]=pct;
+          renderStaged();
           targets.forEach(function(tid){state.peerProg[tid]=pct;});
           Array.prototype.forEach.call($('peersStage').querySelectorAll('.peer-btn'),function(b){
             var tid=b.getAttribute('data-peer-id');
@@ -991,8 +1001,8 @@ PAGE_HTML = r"""<!doctype html>
           });
         }
       };
-      xhr.onload=function(){resolve(xhr.status>=200&&xhr.status<300);};
-      xhr.onerror=function(){resolve(false);};
+      xhr.onload=function(){var ok=xhr.status>=200&&xhr.status<300;fileProg[idx]=ok?'ok':'fail';renderStaged();resolve(ok);};
+      xhr.onerror=function(){fileProg[idx]='fail';renderStaged();resolve(false);};
       xhr.send(file);
     });
   }
@@ -1008,7 +1018,7 @@ PAGE_HTML = r"""<!doctype html>
     },Promise.resolve()).then(function(){
       toast(T().toastUploadDone(ok,fail));
       $('upProgWrap').classList.remove('show');$('upProgBar').style.width='0%';
-      selectedFiles=[];state.peerProg={};state.uploading=false;btn.disabled=false;
+      selectedFiles=[];fileProg={};state.peerProg={};state.uploading=false;btn.disabled=false;
       renderStaged();renderStage();poll();
     });
   });
